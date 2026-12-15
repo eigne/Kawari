@@ -47,11 +47,17 @@ Things only a client can confirm. After a change, check the ones it touches:
 - Casting: the cast bar and animation play; moving early cancels, moving in
   the last half second does not; the recast sweep matches the server (no
   rollback when an action is accepted); queued actions are not refused.
+- With the arena navmesh loaded, try an action and a ground placement across
+  cover, then a backstep toward a wall. The first two should be refused and
+  the backstep should stop on the near side.
 - Hotbar icons, tooltips, combo icons and charges; the job gauge moves.
 - Medals: KO drops a pile, enemies collect it with the pickup animation,
   the header, nameplates and target bar show the counts.
 - Respawn: the confirmation counts down from ten and then returns you to
   your jail at full HP.
+- Finish a custom duty and check that the results open once, show final
+  team scores and player stats, and allow leaving. Queue into a new duty
+  and check that its scoreboard starts fresh.
 - Leaving the arena restores your normal hotbars and UI.
 
 For a real match, log in a second character on another account and queue

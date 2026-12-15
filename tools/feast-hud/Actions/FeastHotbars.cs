@@ -36,7 +36,8 @@ public sealed class FeastHotbarConfig : Dalamud.Configuration.IPluginConfigurati
 // recast data, not "PvP"), so the client would refuse or mistime them. The
 // hooks below answer the client's questions about these actions from the
 // catalog and the server's live hotbar records instead:
-//   GetActionStatus     can it be used now (resources from the director)
+//   GetActionStatus     can it be used now (resources and the server's F6
+//                       "would refuse" flag, from the director)
 //   GetSpellIdForAction what it becomes now (combos, procs)
 //   GetAdjustedCastTime / GetAdjustedRecastTime, GetMaxCharges
 //   GetRecastGroup / GetAdditionalRecastGroup, so the recast sweeps show
@@ -85,8 +86,9 @@ internal sealed unsafe class FeastHotbars : IDisposable
     public FeastHotbarConfig Config => config;
     public void Save() => pi.SavePluginConfig(config);
     private bool Eligible => client.IsLoggedIn && FeastActionMenu.UsesFeastHotbars(client.TerritoryType) && FeastJobActions.Supports(player.ClassJob.RowId);
-    // In the Wolves' Den the layout is shown but the native checks keep it unusable.
-    private bool Castable => Eligible && FeastActionMenu.CanCast(client.TerritoryType);
+    public bool PracticeActive => client.TerritoryType == FeastActionMenu.WolvesDen
+        && resources?.Gauge?.Job == player.ClassJob.RowId;
+    private bool Castable => Eligible && FeastActionMenu.CanCast(client.TerritoryType, PracticeActive);
     // Only the current job's Feast actions are changed; everything else is native.
     private bool Allowed(uint id) => FeastJobActions.Contains(player.ClassJob.RowId, id);
     private HotbarAction? Live(uint id) => live.FirstOrDefault(a => a.BaseId == id);
@@ -162,8 +164,12 @@ internal sealed unsafe class FeastHotbars : IDisposable
     // The client casts and animates the resolved action, as the server does.
     private uint GetSpell(ActionType type, uint id)
         => Castable && type == ActionType.Action && Allowed(id) ? Live(id)?.ResolvedId ?? id : spell.Original(type, id);
-    // Ground-targeted actions: the location packet is not implemented on the
-    // server, so the chosen point is sent as `!feast ground <id> <x> <y> <z>`.
+    // Ground-targeted actions. The server does not decode the client's location
+    // packet, so the chosen point is also sent as
+    // `!feast ground <id> <x> <y> <z> <sequence>`. The client's own UseActionLocation
+    // still runs first: it starts the cast bar, the casting animation and the
+    // recast like any hotbar action, and the server's result acknowledges that
+    // request by its sequence (or its refusal cancels the cast).
     private bool UseGround(ActionManager* manager, ActionType type, uint id, ulong target, System.Numerics.Vector3* position, uint extra, byte route)
     {
         if (!Castable || type != ActionType.Action || !Allowed(id) || !FeastJobActions.IsGroundTargeted(id) || position == null)
@@ -171,7 +177,13 @@ internal sealed unsafe class FeastHotbars : IDisposable
         if (objects.LocalPlayer is { IsCasting: true }) return false;
         var p = *position;
         if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z)) return false;
-        Chat.Send(FormattableString.Invariant($"!feast ground {id} {p.X:R} {p.Y:R} {p.Z:R}"));
+        ushort before = manager->LastUsedActionSequence;
+        if (!location!.Original(manager,type,id,target,position,extra,route)) return false;
+        // Without a new sequence the client did not start the action itself.
+        ushort sequence = manager->LastUsedActionSequence;
+        Chat.Send(sequence != before
+            ? FormattableString.Invariant($"!feast ground {id} {p.X:R} {p.Y:R} {p.Z:R} {sequence}")
+            : FormattableString.Invariant($"!feast ground {id} {p.X:R} {p.Y:R} {p.Z:R}"));
         return true;
     }
     private int GetCastTime(ActionType type, uint id, bool procs, ActionManager.CastTimeProc* proc)
@@ -195,6 +207,9 @@ internal sealed unsafe class FeastHotbars : IDisposable
         {
             if (extra != null) *extra = 0;
             if (!FeastResources.CanUse(id, resources, objects.LocalPlayer?.EntityId ?? 0)) return 0x246;
+            // The server would refuse it (loadout, MP, crowd control...). Letting the
+            // client start it plays the animation until the refusal cuts it off.
+            if (Live(id) is { Blocked: true }) return 0x246;
             // Retain native timing gates and their normal status codes. Returning
             // success during these gates starts requests the server must cancel.
             // Honor the flags: UseAction also probes without these gates to queue.

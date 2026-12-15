@@ -6,8 +6,8 @@ namespace Kawari.FeastHud;
 // Copies the server's job gauge (director record F7) into the client's
 // JobGaugeManager. The client reads these values for its own action checks
 // and hotbar highlights; the gauge widgets themselves are fed separately by
-// NativeResourceGauges. The byte meanings per job come from M.job_gauge in
-// the Lua engine (Jobs.lua and AdditionalJobs.lua).
+// NativeResourceGauges. The byte meanings per job come from each job file's
+// gauge function in the Lua engine (resources/scripts/feast/jobs/).
 internal static unsafe class JobGaugeManagerSync
 {
     public static void Apply(JobGauge gauge)

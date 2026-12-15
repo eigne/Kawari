@@ -22,7 +22,9 @@ The first byte of each record says what it is; numbers are little-endian.
 | `F5` | adrenaline | actor ID (u32), adrenaline 0–100 | each participant |
 | `F4` | party action | actor ID (u32), slot 0–2, action ID (u16), tenths of a second left (u16) | three per participant |
 | `F7` | job gauge | job, six gauge bytes, timer (u16) | the recipient only |
-| `F6` | hotbar action | 0, button ID (u16), current ID (u16), cast ms (u16), recast ms (u16) | the recipient's buttons |
+| `F6` | hotbar action | flags (1 = the server would refuse it whatever the target), button ID (u16), current ID (u16), cast ms (u16), recast ms (u16) | the recipient's buttons |
+| `F8` | scoreboard header | elapsed seconds (u16), number of rows (u8), payload bytes (u16) | finished matches |
+| `F9` | scoreboard payload | nine consecutive bytes, zero-padded in the last record | finished matches |
 | `F3` | commit | medals on the ground (u16) | last |
 
 Phase values: 0 preparation, 1 match, 2 sudden death, 3 Fangs won, 4 Claws
@@ -30,6 +32,15 @@ won, 5 draw. Team values: 0 spectator, 1 Fangs, 2 Claws.
 
 The gauge bytes' meaning depends on the job and is defined by `M.job_gauge`
 in the Lua engine; the HUD maps them onto the game's gauge widgets.
+
+The scoreboard payload repeats one row per player. Each row contains team
+and job (u8 each), final medals (u16), KOs, deaths and assists (u8 each), home
+world (u16), damage and effective healing (u32 each), then a name length
+(u8) and that many UTF-8 bytes (up to 32). The result retains players who
+left and arrives in the same committed frame as the final team scores.
+Damage counts HP removed from enemy players. Healing counts HP restored to
+allies, including the caster. A teammate who damaged the victim in the
+last ten seconds earns an assist when another teammate lands the KO.
 
 ## Rules for the receiver
 
@@ -39,7 +50,7 @@ in the Lua engine; the HUD maps them onto the game's gauge widgets.
   whole frame: the HUD keeps showing the previous one.
 - A frame older than 2.5 seconds counts as missing; the HUD then shows
   "waiting" instead of stale numbers.
-- The HUD consumes `F2`–`F7` itself and only passes `F1` on to the game, whose
+- The HUD consumes `F2`–`F9` itself and only passes `F1` on to the game, whose
   director keeps it as normal director data. The game never reads our other
   records.
 

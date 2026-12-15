@@ -32,6 +32,12 @@ m.internal.damage(a,b,8001); eq(m.internal.has(1,"thundercloud"),true)
 m.command(1,"thunder",2,3.1); eq(m.internal.has(1,"thundercloud"),nil)
 eq(b.hp,38799)
 m,a,b,p=setup(25)
+m.command(1,"thunder",2,0)
+m.internal.damage(a,b,7800)
+m.advance(12) -- A delayed update must stop ticking once the effect removes itself.
+eq(b.hp,41400)
+eq(b.statuses.thunder_1,nil)
+m,a,b,p=setup(25)
 m.command(1,"loadout swiftcast manaward",0,0)
 a.mp=5000; m.command(1,"manaward",1,0); m.internal.damage(b,a,2500); eq(a.hp,50000); eq(a.mp,7500)
 m.command(1,"swiftcast",1,1); m.command(1,"flare",2,1); eq(p.pending,nil); eq(a.mp,3500)
@@ -41,11 +47,16 @@ m.command(1,"yukikaze",2,0); eq(p.kenki,15)
 m.command(1,"yukikaze",2,2.4); eq(p.kenki,25)
 m.command(1,"yukikaze",2,4.8); eq(p.kenki,35); eq(b.hp,45400)
 m.command(1,"midare_setsugekka",2,7.2); m.advance(8.5); eq(p.meditation,1); eq(p.kenki,55)
-m.command(1,"tsubame_gaeshi",2,8.6); eq(p.meditation,2); eq(p.kenki,75)
-m.command(1,"shoha",2,8.7); eq(p.meditation,0)
-m.command(1,"chiten",1,9); eq(p.kenki,50)
-m.internal.damage(b,a,1000); eq(a.hp,49500); eq(p.kenki,55)
-eq(m.command(1,"tenka_goken",2,10),"Action is on cooldown.")
+-- Kaeshi is on the GCD (Midare's started at 7.2), and uses one of two charges.
+eq(m.command(1,"tsubame_gaeshi",2,8.6),"Global cooldown is active.")
+m.command(1,"tsubame_gaeshi",2,9.6); eq(p.meditation,2); eq(p.kenki,75); eq(p.gcd>11.9,true)
+eq(#p.cooldowns.tsubame,1)
+-- Another weaponskill in between forgets the Iaijutsu.
+m.command(1,"yukikaze",2,12); eq(m.command(1,"tsubame_gaeshi",2,14.4),"Execute the corresponding Iaijutsu immediately beforehand.")
+m.command(1,"shoha",2,14.5); eq(p.meditation,0)
+m.command(1,"chiten",1,14.6); eq(p.kenki,65)
+m.internal.damage(b,a,1000); eq(a.hp,49500); eq(p.kenki,70)
+eq(m.command(1,"tenka_goken",2,15),"Action is on cooldown.")
 m,a,b,p=setup(34)
 m.command(1,"loadout fetter_ward bloodbath",0,0); m.command(1,"fetter_ward",1,0)
 m.internal.buff(b,a,"stun",2); eq(m.blocked(1,false),false)
@@ -63,6 +74,10 @@ m,a,b,p=setup(19)
 m.command(1,"loadout rampart retaliation",0,0); m.command(1,"rampart",1,0)
 m.command(1,"intervention",3,0); m.internal.damage(b,m.actors[3],1000); eq(m.actors[3].hp,49300)
 m.command(1,"retaliation",1,0); m.internal.damage(b,a,1000); eq(a.hp,49200); eq(b.hp,49200)
+-- The counter is shown as its own hit.
+m.drain(); m.internal.damage(b,a,1000)
+local counter; for _,e in ipairs(m.drain()) do if e.kind=="counter" then counter=e end end
+eq(counter.actor,a.id); eq(counter.target,b.id); eq(counter.amount,800)
 -- Every registered action has a native ID and enforces its job restriction.
 m,a,b,p=setup(34)
 p.kenki=50
@@ -115,6 +130,10 @@ m,a,b,p=setup(21);a.hp=40000
 m.command(1,"heavy_swing",2,0);m.command(1,"heavy_swing",2,2.4);m.command(1,"heavy_swing",2,4.8)
 eq(p.beast,40);eq(b.hp,46400);eq(a.hp,41400)
 eq(m.command(1,"fell_cleave",2,7.2),"Not enough Beast Gauge.")
+-- The HUD greys the button out, so the client does not start the GCD.
+local function war_blocked(id) for _,r in ipairs(m.hotbar(1)) do if r[1]==id then return r[5] end end end
+eq(war_blocked(8763),1);eq(war_blocked(8758),0)
+p.beast=50;eq(war_blocked(8763),0);p.beast=40
 m.command(1,"infuriate",1,7.2);eq(m.resolve(a,"fell_cleave"),"inner_chaos")
 m.command(1,"fell_cleave",2,7.2);eq(p.beast,40);eq(b.hp,44400);eq(a.hp,43400)
 eq(m.modify_damage(1,2,1000,8),1100);eq(m.modify_damage(1,2,1000,17.2),1000)

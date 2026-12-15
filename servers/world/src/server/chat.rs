@@ -38,7 +38,8 @@ pub fn handle_chat_messages(
 ) -> bool {
     match msg {
         ToServer::Message(from_id, from_actor_id, msg) => {
-            if msg.message.to_string().starts_with(DEBUG_COMMAND_TRIGGER) {
+            let text = msg.message.to_string();
+            if text.starts_with(DEBUG_COMMAND_TRIGGER) {
                 // Process any server-side debug commands
                 if !process_debug_commands(
                     network.clone(),
@@ -66,6 +67,11 @@ pub fn handle_chat_messages(
 
                     return true; // Don't broadcast to other players.
                 }
+            }
+
+            // The HUD's Den poll is private and should not appear in Say.
+            if text == "!feast denhud" {
+                return true;
             }
 
             // If it wasn't a debug command, send to other players:

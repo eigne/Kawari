@@ -1,5 +1,12 @@
 # Practice dummies
 
+In Wolves' Den Pier, walk onto the training dock by the Maelstrom Drill
+Sergeant and target the Striking Dummy between the four wooden props.
+The Feast HUD enables your PvP hotbar, combos and job gauge near the dock.
+The dummy restores its HP when depleted. Players nearby are allies, so
+the same practice area can be shared. Use `!whm adrenaline` in Say to
+fill the gauge immediately when testing a limit break.
+
 `server/feast/practice.rs` gives one player something to hit without a
 second character. It only works when you are the only real player in the
 arena, and starts a fresh match.

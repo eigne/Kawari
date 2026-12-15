@@ -356,6 +356,13 @@ pub fn set_shared_group_timeline_state(
 
 // Sends the ActorControls to inform the actor that they're dead.
 pub fn kill_actor(network: Arc<Mutex<NetworkState>>, instance: &mut Instance, actor_id: ObjectId) {
+    if instance
+        .find_actor(actor_id)
+        .is_some_and(|actor| actor.get_common_spawn().mode != CharacterMode::Dead)
+        && let Some(arena) = &mut instance.feast.arena
+    {
+        arena.record_death(actor_id);
+    }
     if super::feast::in_arena(instance)
         && matches!(
             instance.find_actor(actor_id),

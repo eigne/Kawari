@@ -351,15 +351,26 @@ impl ZoneConnection {
         {
             let mut game_data = self.game_data.lock();
 
-            let weapon = self.player_data.inventory.equipped.main_hand.item_id;
-            let item_info = game_data
-                .get_item_info(ItemInfoQuery::ById(weapon))
-                .unwrap();
-            classjobs = game_data.get_applicable_classjobs(item_info.classjob_category as u16);
+            let weapon = self.player_data.inventory.equipped.main_hand;
+            classjobs = if weapon.quantity > 0
+                && let Some(item_info) = game_data.get_item_info(ItemInfoQuery::ById(weapon.item_id))
+            {
+                game_data.get_applicable_classjobs(item_info.classjob_category as u16)
+            } else {
+                Vec::new()
+            };
         }
 
-        self.player_data.classjob.current_class = classjobs.first().copied().unwrap() as i32;
-        assert!(self.player_data.classjob.current_class != 0); // If this is 0, then something went seriously wrong.
+        // An empty main hand means our inventory no longer matches the
+        // client's. Keep the current class rather than dropping the connection.
+        let Some(&classjob) = classjobs.iter().find(|&&id| id != 0) else {
+            tracing::warn!(
+                "No class for main hand item {}; keeping the current class",
+                self.player_data.inventory.equipped.main_hand.item_id
+            );
+            return;
+        };
+        self.player_data.classjob.current_class = classjob as i32;
 
         self.update_class_info().await;
         self.finish_changing_class().await;

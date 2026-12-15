@@ -5,7 +5,7 @@ arena exists, the Kawari server from this repository, Dalamud with the Feast
 HUD plugin, and a character allowed to use debug commands. Do the steps in
 this order the first time.
 
-The supported client is **7.57h1 (game version 2026.10.16.0000.0000)**. The
+The supported client is **7.58h1 (game version 2026.11.25.0000.0000)**. The
 client data patch and the HUD both check the version and refuse others; see
 [Updating to a new client](known-gaps.md#updating-to-a-new-client-version).
 
@@ -21,11 +21,11 @@ the game, its launchers and Kawari closed.
 ```powershell
 $game = "C:\Program Files (x86)\SquareEnix\FINAL FANTASY XIV - A Realm Reborn\game"
 # 1a. The territory row (map, weather, place names).
-python tools/feast-map/feast_map.py prepare --game $game --output backups/feast-map-7.57h1
+python tools/feast-map/feast_map.py prepare --game $game --output backups/feast-map-7.58h1
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/feast-map/Install-FeastMap.ps1
 # 1b. The duty: ContentFinderCondition 476, InstanceContent 40022, and the
 #     territory's link to them. Needs 1a first.
-python tools/feast-map/prepare_feast_duty.py --game $game --output backups/feast-duty-7.57h1
+python tools/feast-map/prepare_feast_duty.py --game $game --output backups/feast-duty-7.58h1
 powershell -NoProfile -ExecutionPolicy Bypass -File tools/feast-map/Install-FeastDuty.ps1
 ```
 

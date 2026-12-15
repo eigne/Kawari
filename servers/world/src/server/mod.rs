@@ -329,6 +329,7 @@ fn server_logic_tick(
 
         for instance in &mut data.instances {
             feast::tick(instance, &network);
+            feast::den::tick(instance, &network, &game_data);
             let mut haters = HashMap::new();
             npc_behavior::npc_behavior(network.clone(), game_data.clone(), instance, &mut haters);
 
@@ -906,6 +907,22 @@ pub async fn server_main_loop(
         if let Err(err) = lua.init(game_data.clone()) {
             tracing::warn!("Failed to load Init.lua: {:?}", err);
         }
+    }
+
+    {
+        // Feast casts finish on time instead of on the next 500 ms world tick.
+        let data = data.clone();
+        let network = network.clone();
+        tokio::task::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_millis(50));
+            loop {
+                interval.tick().await;
+                let mut data = data.lock();
+                for instance in &mut data.instances {
+                    feast::cast_tick(instance, &network);
+                }
+            }
+        });
     }
 
     {

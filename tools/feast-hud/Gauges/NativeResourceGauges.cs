@@ -43,10 +43,14 @@ internal sealed unsafe class NativeResourceGauges : IDisposable
         }
         catch { lifecycle.UnregisterListener(BeforeLimit); refreshJob.Dispose(); throw; }
     }
-    private uint ActiveJob => director.InArena ? objects.LocalPlayer?.ClassJob.RowId ?? 0 : 0;
+    public DirectorFrame? PracticeFrame { get; set; }
+    private bool Active => director.InArena || PracticeFrame != null;
+    private uint ActiveJob => Active ? objects.LocalPlayer?.ClassJob.RowId ?? 0 : 0;
     private NativeJobGaugeData.Layout? Identify(nint addon) => addon == 0 ? null
         : NativeJobGaugeData.Identify(new ReadOnlySpan<byte>((void*)(addon + 8), 32), ActiveJob);
-    private DirectorFrame? Current => director.InArena && Environment.TickCount64 - director.Received < 2500 ? director.Frame : null;
+    private DirectorFrame? Current => director.InArena
+        ? Environment.TickCount64 - director.Received < 2500 ? director.Frame : null
+        : PracticeFrame;
     private void RefreshJob(nint addon, NumberArrayData** numbers, StringArrayData** strings)
     {
         var layout = Identify(addon);
@@ -121,7 +125,7 @@ internal sealed unsafe class NativeResourceGauges : IDisposable
         var n = stage->GetNumberArrayData((NumberArrayType)43);
         var s = stage->GetStringArrayData((StringArrayType)75);
         if (n == null || n->Size < 7 || s == null || s->Size < 1) return;
-        if (!director.InArena)
+        if (!Active)
         {
             if (savedLimit == null) return;
             for (int i = 0; i < 7; i++) n->SetValue(i, savedLimit[i]);

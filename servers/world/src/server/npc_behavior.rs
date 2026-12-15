@@ -45,6 +45,7 @@ pub fn npc_behavior(
         .practice
         .keys()
         .copied()
+        .chain(instance.feast.den_dummies.iter().copied())
         .chain(
             instance
                 .feast

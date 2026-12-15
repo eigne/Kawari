@@ -18,6 +18,7 @@
 # The Feast
 - [Developer guide](feast/intro.md)
   - [Setting up](feast/setup.md)
+  - [Hosting a match for friends](feast/hosting.md)
   - [Architecture](feast/architecture.md)
   - [The arena](feast/arena.md)
   - [Match rules](feast/match-rules.md)

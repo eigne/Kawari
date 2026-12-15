@@ -99,7 +99,16 @@ test("queued actions may arrive slightly early without shortening recasts",funct
     local m=fresh();m.command(1,"cure",2,0);m.advance(1.5)
     assert(m.command(1,"cure",2,2.3):find("Casting"),"0.1s early within tolerance");m.advance(3.8)
     eq(m.players[1].gcd,4.8,"GCD chains from the previous deadline")
-    assert(m.command(1,"cure",2,4.5):find("Global cooldown"),"0.3s early refused")
+    assert(m.command(1,"cure",2,4.2):find("Global cooldown"),"0.6s early refused")
+    eq(m.command(1,"cure",2,4.5),"","0.3s early is held");eq(m.players[1].pending,nil)
+    m.advance(4.79);eq(m.players[1].pending,nil,"not before the GCD ends")
+    m.drain();m.advance(4.8);assert(m.players[1].pending,"used when the GCD ends")
+    local cast;for _,e in ipairs(m.drain()) do if e.kind=="cast" then cast=e end end
+    eq(cast.message,"cure");assert(math.abs(m.players[1].gcd-7.2)<1e-9,"held action keeps the chained GCD")
+    m=fresh();m.command(1,"cure",2,0);m.advance(1.5)
+    m.command(1,"cure",2,2.0);m.actors[2].hp=0;m.drain();m.advance(2.4)
+    local cancelled=false;for _,e in ipairs(m.drain()) do if e.kind=="cancel" then cancelled=true end end
+    assert(cancelled,"a held action that fails cancels the client's cast")
     m=fresh();m.command(1,"tetra",2,0);m.command(1,"tetra",2,0)
     m.command(1,"tetra",2,14.9);eq(m.actors[2].hp,13000)
     assert(m.command(1,"tetra",2,29.7):find("cooldown"),"charge chained to 45s, not 29.9s")

@@ -130,6 +130,7 @@ pub struct Match {
     pub phase: Phase,
     /// End of the current phase.
     pub deadline: f64,
+    pub result_seconds: u16,
     pub players: BTreeMap<u32, Player>,
     pub drops: Vec<Drop>,
     next_drop: u32,
@@ -146,6 +147,7 @@ impl Match {
         Self {
             phase: Phase::Countdown,
             deadline: now + COUNTDOWN,
+            result_seconds: 0,
             players: BTreeMap::new(),
             drops: Vec::new(),
             next_drop: 1,
@@ -272,6 +274,15 @@ impl Match {
     }
 
     fn finish(&mut self, winner: Option<Team>, now: f64) {
+        let phase_end = self.deadline;
+        let duration = if self.phase == Phase::SuddenDeath {
+            MATCH_TIME + SUDDEN_DEATH
+        } else {
+            MATCH_TIME
+        };
+        self.result_seconds = (now.min(phase_end) - (phase_end - duration))
+            .max(0.0)
+            .ceil() as u16;
         self.phase = Phase::Finished(winner);
         self.announcements.push(self.status(now));
         self.drops.clear();
@@ -741,6 +752,7 @@ pub(super) mod tests {
         assert_eq!(m.scores(), (50, 100));
         m.step(COUNTDOWN + MATCH_TIME + 80.0, &p);
         assert_eq!(m.scores(), (50, 100));
+        assert_eq!(m.result_seconds, MATCH_TIME as u16);
     }
 
     #[test]
@@ -754,9 +766,11 @@ pub(super) mod tests {
         p[1].position = [0.0; 3];
         m.step(COUNTDOWN + MATCH_TIME + 2.0, &p);
         assert_eq!(m.phase, Phase::Finished(Some(Team::Claw)));
+        assert_eq!(m.result_seconds, MATCH_TIME as u16 + 2);
         let (mut m, p) = active();
         m.step(COUNTDOWN + MATCH_TIME + SUDDEN_DEATH, &p);
         assert_eq!(m.phase, Phase::Finished(None));
+        assert_eq!(m.result_seconds, (MATCH_TIME + SUDDEN_DEATH) as u16);
     }
 
     #[test]

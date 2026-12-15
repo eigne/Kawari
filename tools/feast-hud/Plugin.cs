@@ -1,4 +1,5 @@
 using Dalamud.Game.Command;
+using Dalamud.Bindings.ImGui;
 using Dalamud.Game.Addon.Lifecycle;
 using Dalamud.Game.Addon.Lifecycle.AddonArgTypes;
 using Dalamud.Interface.Windowing;
@@ -40,9 +41,12 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly NativeResourceGauges resourceGauges;
     private readonly NativeNamePlateMedals namePlateMedals;
     private readonly RespawnPrompt respawnPrompt;
+    private readonly DenPracticeFeed denPractice;
     private readonly WindowSystem windows = new("Kawari.FeastHud");
     private readonly FeastActionsWindow actionsWindow;
-    private bool openedByProfile, loadoutSynced;
+    private readonly ScoreboardWindow scoreboardWindow;
+    private bool openedByProfile;
+    private (uint Territory, uint Job) loadoutContext;
     private bool InArena => client.IsLoggedIn && client.TerritoryType == FeastActionMenu.Arena;
     private DirectorFrame? FreshFrame => Environment.TickCount64 - native.Received < FrameLifetimeMs ? native.Frame : null;
 
@@ -65,8 +69,16 @@ public sealed unsafe class Plugin : IDalamudPlugin
         catch { actionDetail.Dispose(); hotbars.Dispose(); native.Dispose(); throw; }
         namePlateMedals = new NativeNamePlateMedals(namePlates, native);
         respawnPrompt = new RespawnPrompt(gameGui, objects, chat, native);
+        denPractice = new DenPracticeFeed(client, chat);
         actionsWindow = new FeastActionsWindow(client, player, gameGui, textures, data, hotbars);
         windows.AddWindow(actionsWindow);
+        scoreboardWindow = new ScoreboardWindow(data, textures)
+        {
+            Size = new(830, 365),
+            SizeCondition = ImGuiCond.FirstUseEver,
+            SizeConstraints = new() { MinimumSize = new(670, 320), MaximumSize = new(1200, 800) },
+        };
+        windows.AddWindow(scoreboardWindow);
         pi.UiBuilder.Draw += windows.Draw;
         pi.UiBuilder.OpenMainUi += ToggleActions;
         // The CC-era PvP Profile replaced the Feast PvP Actions window; open it alongside.
@@ -75,16 +87,21 @@ public sealed unsafe class Plugin : IDalamudPlugin
         framework.Update += Update;
         commands.AddHandler("/feastactions", new CommandInfo((_, _) => ToggleActions()) { HelpMessage = "Open the Feast PvP Actions window (Wolves' Den only)." });
         commands.AddHandler("/feasthud", new CommandInfo((_, _) => chat.Print("Feast uses the native match header. Move or scale it with Crystalline Conflict Progress Gauge in HUD Layout.")) { HelpMessage = "Native Feast header follows the Crystalline Conflict Progress Gauge HUD position." });
+        commands.AddHandler("/feastresults", new CommandInfo((_, _) => scoreboardWindow.Reopen()) { HelpMessage = "Reopen the results for the current Feast match." });
     }
 
     private void Update(IFramework _)
     {
         native.Update();
         namePlateMedals.Update();
+        var practice = denPractice.Update();
+        resourceGauges.PracticeFrame = practice;
         resourceGauges.Update();
-        hotbars.Update(FreshFrame);
-        SyncLoadout(FreshFrame);
+        var frame = FreshFrame ?? practice;
+        hotbars.Update(frame);
+        SyncLoadout(frame);
         respawnPrompt.Update();
+        scoreboardWindow.Update(FreshFrame, InArena);
         if (actionsWindow.IsOpen && !actionsWindow.InDen) { actionsWindow.IsOpen = false; openedByProfile = false; }
         CloseProfileOutsideDen();
     }
@@ -118,12 +135,14 @@ public sealed unsafe class Plugin : IDalamudPlugin
     {
         var self = frame?.Players.FirstOrDefault(p => p.Id == objects.LocalPlayer?.EntityId);
         actionsWindow.EquippedAdditional = self?.Actions ?? [];
-        if (!InArena) { loadoutSynced = false; return; }
-        if (loadoutSynced || self == null || frame!.Summary.Phase != "prep") return;
-        loadoutSynced = true;
+        bool practice = hotbars.PracticeActive;
+        if (!InArena && !practice) { loadoutContext = default; return; }
         uint job = player.ClassJob.RowId;
+        var context = (client.TerritoryType, job);
+        if (loadoutContext == context || self == null || !practice && frame!.Summary.Phase != "prep") return;
+        loadoutContext = context;
         if (!hotbars.Config.Loadouts.TryGetValue(job, out var wanted) || !FeastActionMenu.ValidLoadout(job, wanted)) return;
-        var current = actionsWindow.Loadout(job);
+        var current = self.Actions.Where(action => !action.IsAdrenaline).Select(action => FeastJobActions.Find(action.Id)?.Key);
         if (!current.Order().SequenceEqual(wanted.Order())) Chat.Send(FeastActionMenu.LoadoutCommand(wanted));
     }
 
@@ -136,6 +155,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
         windows.RemoveAllWindows();
         commands.RemoveHandler("/feastactions");
         commands.RemoveHandler("/feasthud");
+        commands.RemoveHandler("/feastresults");
+        denPractice.Dispose();
         respawnPrompt.Dispose();
         namePlateMedals.Dispose();
         resourceGauges.Dispose();

@@ -13,6 +13,7 @@ pub const GCD_GROUP: u32 = 57;
 
 #[derive(Debug, Deserialize)]
 pub struct JobAction {
+    pub job: u8,
     /// Historical Action sheet row.
     pub id: u32,
     /// Name used by the Lua engine (`actions[key]`) and in commands.

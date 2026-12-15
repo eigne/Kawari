@@ -1,0 +1,23 @@
+[Unit]
+Description=Kawari Feast game server
+After=network-online.target tailscaled.service
+Wants=network-online.target
+ConditionPathExists=/opt/kawari/current/bin/kawari-world
+
+[Service]
+User=kawari
+Group=kawari
+WorkingDirectory=/var/lib/kawari
+Environment=LD_LIBRARY_PATH=/opt/kawari/oodle
+Environment=RUST_LOG=info,kawari_login=warn,kawari_lobby=warn
+ExecStart=/usr/local/libexec/kawari-run
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/kawari
+
+[Install]
+WantedBy=multi-user.target

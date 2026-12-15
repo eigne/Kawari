@@ -41,6 +41,10 @@ pub struct Event {
     pub message: String,
     /// Every target an `animation` hit, for area actions.
     pub hits: Vec<Hit>,
+    /// For a ground-targeted cast or result, x/y/z store the aim point.
+    pub ground_targeted: bool,
+    /// An `animation` that ends a cast (rather than an instant action).
+    pub cast: bool,
     pub x: f32,
     pub y: f32,
     pub z: f32,
@@ -58,6 +62,13 @@ const SPRINT: u16 = 50;
 const HOLMGANG_STATUSES: [u16; 3] = [88, 1304, 1305];
 /// The client's action result packet holds at most eight targets.
 const MAX_TARGETS: usize = 8;
+/// The action shown for a practice dummy's attack.
+const STRIKE_ACTION: u32 = 870;
+/// The action shown for a counter-attack: a plain auto-attack swing, which
+/// does not interrupt what the countering player is doing.
+const COUNTER_ACTION: u32 = 7;
+/// The animation lock after a finished cast, as on retail.
+const CAST_ANIMATION_LOCK: f32 = 0.1;
 
 pub fn apply(instance: &mut Instance, network: &Arc<Mutex<NetworkState>>, events: Vec<Event>) {
     for event in events.into_iter().flat_map(split_large_area_hits) {
@@ -65,7 +76,17 @@ pub fn apply(instance: &mut Instance, network: &Arc<Mutex<NetworkState>>, events
         match event.kind.as_str() {
             // A cast bar starting (amount = cast time in ms) or an action
             // landing (amount = total HP change, hits = every target).
-            "cast" | "animation" => send_presentation(instance, network, &event),
+            "cast" | "animation" => {
+                tracing::info!(
+                    player = event.actor,
+                    action = %event.message,
+                    target = event.target,
+                    hits = event.hits.len(),
+                    "Feast {}",
+                    if event.kind == "cast" { "cast started" } else { "action landed" }
+                );
+                send_presentation(instance, network, &event)
+            }
             // An interrupted cast refunds the GCD it reserved when it started.
             "reset_gcd" => send_cooldown(network, target, GCD_GROUP, 0, 0),
             // A cooldown changed outside the normal flow (e.g. reduced by
@@ -133,14 +154,34 @@ pub fn apply(instance: &mut Instance, network: &Arc<Mutex<NetworkState>>, events
             }
             // New HP or MP value for the target.
             "hp" | "mp" => {
+                let mut hp_change = None;
+                let den_dummy = instance.feast.den_dummies.contains(&target);
                 if let Some(actor) = instance.find_actor_mut(target) {
                     let common = actor.get_common_spawn_mut();
                     if event.kind == "hp" {
-                        common.health_points = event.amount.min(common.max_health_points);
+                        let new_hp = if den_dummy && event.amount == 0 {
+                            common.max_health_points
+                        } else {
+                            event.amount.min(common.max_health_points)
+                        };
+                        hp_change = Some((common.health_points, new_hp));
+                        common.health_points = new_hp;
                     } else {
                         common.resource_points =
                             event.amount.min(common.max_resource_points as u32) as u16;
                     }
+                }
+                if let Some((before, after)) = hp_change
+                    && let Some(arena) = &mut instance.feast.arena
+                {
+                    arena.scoreboard.record_hp(
+                        arena.rules.phase,
+                        arena.now(),
+                        event.actor,
+                        event.target,
+                        before,
+                        after,
+                    );
                 }
                 crate::server::actor::update_actor_hp_mp(network.clone(), instance, target);
             }
@@ -221,6 +262,38 @@ pub fn apply(instance: &mut Instance, network: &Arc<Mutex<NetworkState>>, events
             // Removes one native status (amount = status ID), e.g. after Purify.
             "cleanse" => remove_statuses(instance, network, target, &[event.amount as u16]),
             "remove_holmgang" => remove_statuses(instance, network, target, &HOLMGANG_STATUSES),
+            // A sparring dummy's attack: HP already changed through an `hp` event.
+            "strike" => {
+                tracing::info!(
+                    dummy = event.actor,
+                    target = event.target,
+                    amount = event.amount,
+                    "Feast dummy strike"
+                );
+                send_strike(instance, network, ObjectId(event.actor), target, event.amount)
+            }
+            // A counter-attack (Retaliation, Chiten): HP already changed through an `hp` event.
+            "counter" => {
+                tracing::info!(
+                    player = event.actor,
+                    target = event.target,
+                    amount = event.amount,
+                    "Feast counter-attack"
+                );
+                send_hit(instance, network, ObjectId(event.actor), target, event.amount, COUNTER_ACTION)
+            }
+            "dummy_idle" => tracing::info!(
+                dummy = event.actor,
+                reason = %event.message,
+                "Feast dummy idle"
+            ),
+            // A GCD action that arrived early, held until the GCD ends.
+            "queued" => tracing::info!(
+                player = event.actor,
+                action = %event.message,
+                target = event.target,
+                "Feast action queued"
+            ),
             _ => tracing::warn!(?event, "Unknown Feast effect"),
         }
     }
@@ -276,6 +349,69 @@ fn remove_statuses(
         }
     }
     send_effects_list(network.clone(), instance, target);
+}
+
+/// The attack animation and damage number of a practice dummy's hit.
+pub(super) fn send_strike(
+    instance: &Instance,
+    network: &Arc<Mutex<NetworkState>>,
+    source: ObjectId,
+    target: ObjectId,
+    amount: u32,
+) {
+    send_hit(instance, network, source, target, amount, STRIKE_ACTION);
+}
+
+/// Shows a plain hit for damage already applied: a dummy's strike or a counter-attack.
+fn send_hit(
+    instance: &Instance,
+    network: &Arc<Mutex<NetworkState>>,
+    source: ObjectId,
+    target: ObjectId,
+    amount: u32,
+    action: u32,
+) {
+    let target_id = ObjectTypeId {
+        object_id: target,
+        ..Default::default()
+    };
+    let mut effects = [TargetEffect::default(); 8];
+    effects[0].0 = TargetEffectKind::Damage {
+        damage_kind: DamageKind::default(),
+        damage_type: DamageType::Physical,
+        damage_element: DamageElement::Unaspected,
+        bonus_percent: 0,
+        unk3: 0,
+        unk4: 0,
+        amount: amount.min(u16::MAX as u32) as u16,
+    };
+    let mut network = network.lock();
+    let result = ActionEffect {
+        action_id: action,
+        spell_id: action as u16,
+        action_type: ActionType::Action,
+        animation_target_id: target_id,
+        targets: vec![target_id],
+        effects,
+        // A counter must not lock the countering player out of their own actions.
+        animation_lock: if action == COUNTER_ACTION {
+            0.0
+        } else {
+            kawari::common::ANIMATION_LOCK_TIME
+        },
+        global_sequence: network.global_action_sequence,
+        ..Default::default()
+    };
+    network.global_action_sequence = network.global_action_sequence.wrapping_add(1);
+    network.send_in_range_inclusive_instance(
+        source,
+        instance,
+        FromServer::PacketSegment(
+            ServerZoneIpcSegment::new(ServerZoneIpcData::ActionEffect1(result)),
+            source,
+        ),
+        DestinationNetwork::ZoneClients,
+    );
 }
 
 /// Sends a cast bar or an action result to everyone nearby.
@@ -343,13 +479,12 @@ pub(super) fn presentation(instance: &Instance, event: &Event) -> Option<ServerZ
         object_id: ObjectId(event.target),
         ..Default::default()
     };
+    let position = if event.ground_targeted {
+        Position(glam::Vec3A::new(event.x, event.y, event.z))
+    } else {
+        actor.position()
+    };
     if event.kind == "cast" {
-        // Ground-targeted casts aim at their point rather than the caster.
-        let position = if matches!(event.message.as_str(), "soten" | "cometeor") {
-            Position(glam::Vec3A::new(event.x, event.y, event.z))
-        } else {
-            actor.position()
-        };
         return Some(ServerZoneIpcData::ActorCast {
             spell_id: action_id as u16,
             action_id,
@@ -363,17 +498,25 @@ pub(super) fn presentation(instance: &Instance, event: &Event) -> Option<ServerZ
             position,
         });
     }
-    let is_area =
-        event.hits.len() > 1 || event.hits.first().is_some_and(|h| h.target != event.target);
+    // After a cast bar the client only waits briefly before the next action;
+    // the full lock after a finished cast would delay every following GCD.
+    let animation_lock = if event.cast {
+        CAST_ANIMATION_LOCK
+    } else {
+        kawari::common::ANIMATION_LOCK_TIME
+    };
+    let is_area = event.ground_targeted
+        || event.hits.len() > 1
+        || event.hits.first().is_some_and(|h| h.target != event.target);
     if is_area {
         let mut result = AoeActionResult {
             animation_target_id: target,
             action_id,
             spell_id: action_id as u16,
             action_type: ActionType::Action,
-            animation_lock: kawari::common::ANIMATION_LOCK_TIME,
+            animation_lock,
             rotation: common.rotation,
-            position: actor.position(),
+            position,
             effect_count: event.hits.len().min(MAX_TARGETS) as u8,
             ..Default::default()
         };
@@ -392,7 +535,7 @@ pub(super) fn presentation(instance: &Instance, event: &Event) -> Option<ServerZ
         action_id,
         spell_id: action_id as u16,
         action_type: ActionType::Action,
-        animation_lock: kawari::common::ANIMATION_LOCK_TIME,
+        animation_lock,
         rotation: common.rotation,
         effects: target_effects(event.amount, event.healing),
         // Presentation only: HP/MP were already applied by the rules engine.

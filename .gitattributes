@@ -2,3 +2,6 @@ servers/world/migrations/current_world/up.sql linguist-generated
 servers/login/migrations/current_login/up.sql linguist-generated
 resources/dropins/** linguist-generated
 resources/data/scrambler/** linguist-generated
+/tools/feast-deploy/*.sh text eol=lf
+/tools/feast-deploy/*.service text eol=lf
+/tools/feast-deploy/*.timer text eol=lf

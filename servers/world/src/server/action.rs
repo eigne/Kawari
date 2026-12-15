@@ -38,7 +38,8 @@ pub fn handle_action_messages(
         {
             let mut data = data.lock();
             if let Some(instance) = data.find_actor_instance_mut(*from_actor_id)
-                && super::feast::in_arena(instance)
+                && (super::feast::in_arena(instance)
+                    || super::feast::den::handles_action(instance, *from_actor_id, request))
             {
                 // Feast actions follow the Lua combat engine, not action scripts.
                 super::feast::arena::tick(instance, &network);

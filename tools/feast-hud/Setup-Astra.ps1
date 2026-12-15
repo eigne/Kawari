@@ -5,8 +5,8 @@
 param(
     [Parameter(Mandatory=$true)][string]$ProfileId,
     [Parameter(Mandatory=$true)][string]$AccountId,
-    [string]$DalamudVersion = '15.0.3.9',
-    [string]$GameVersion = '2026.10.16.0000.0000'
+    [string]$DalamudVersion = '15.0.4.2',
+    [string]$GameVersion = '2026.11.25.0000.0000'
 )
 $ErrorActionPreference = 'Stop'
 if (Get-Process astra -ErrorAction SilentlyContinue) { throw 'Close Astra before configuring it.' }

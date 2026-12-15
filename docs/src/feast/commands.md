@@ -27,7 +27,7 @@ character needs the rank Kawari requires for those.
 | `!feast actions` | Lists your job's Feast action keys. |
 | `!feast job` | Shows your job resources (gauge values). |
 | `!feast loadout <a> <b>` | Sets your two additional actions, during preparation only. The HUD sends this for you. |
-| `!feast ground <id> <x> <y> <z>` | Uses a ground-targeted action. The HUD sends this for you. |
+| `!feast ground <id> <x> <y> <z> [sequence]` | Uses a ground-targeted action. The HUD sends this for you, with the client's request sequence. |
 | `!feast hud` | Replies with a hidden respawn countdown. The HUD polls this in exploration mode. |
 | `!whm <text>` | Sends `<text>` to the combat engine as your command: an action key (`!whm glare` uses Glare on your target), `list`, `status`, `adrenaline` (fills your adrenaline, for testing). |
 
@@ -37,3 +37,4 @@ character needs the rank Kawari requires for those.
 |---|---|
 | `/feastactions` | Opens the PvP Actions window (Wolves' Den only). |
 | `/feasthud` | Explains where to move the match header (HUD Layout: Crystalline Conflict Progress Gauge). |
+| `/feastresults` | Reopens the scoreboard for the finished match while you are in the arena. |

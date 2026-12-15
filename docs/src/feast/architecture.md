@@ -48,9 +48,11 @@ Search for `feast::` to find them all:
 | File | What it does |
 |---|---|
 | `Engine.lua` | The engine: state, damage/healing, statuses, casts, cooldowns, the public functions the server calls, and the White Mage kit. Its header comment is the reference for the engine's API. |
-| `Jobs.lua` | Black Mage, Samurai, Paladin, Warrior, Dragoon, plus the hooks every job shares (roles, damage modifiers, combos, job gauges, hotbars). |
-| `AdditionalJobs.lua` | The other 13 jobs. Wraps the hooks from `Jobs.lua`. |
-| `AdditionalActionData.lua` | Generated metadata (IDs, cast and recast times, ranges, cooldown groups) for `AdditionalJobs.lua`. |
+| `jobs/init.lua` | Loads the files below, in order. |
+| `jobs/Common.lua` | What every job file shares: constants, helpers, `action`/`define_job`, and the engine hooks (damage modifiers, shields, combos, job gauges, hotbars) built from what the job files register. |
+| `jobs/Roles.lua` | Role actions and limit breaks for each role. |
+| `jobs/<Job>.lua` | One file per job (`Paladin.lua`, `Reaper.lua`, ...): its actions, resources, gauge, combos and procs, and what its statuses do. White Mage's actions are in `Engine.lua`. |
+| `jobs/ActionData.lua` | Generated metadata (IDs, cast and recast times, ranges, cooldown groups) for the jobs defined with `action("key", ...)`. |
 
 Tests for the engine are Lua files in `resources/tests/feast_*.lua`, run by
 `cargo test` (see [Testing](testing.md)). `resources/scripts/commands/debug/Feast.lua`

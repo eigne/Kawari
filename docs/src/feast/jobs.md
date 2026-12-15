@@ -11,11 +11,11 @@ are](#how-faithful-the-kits-are) before trusting a number.
 
 | What | Where |
 |---|---|
-| Action metadata (ID, name, icon, cast, recast, groups, range, MP) | `resources/feast-actions.json` (all jobs); also `resources/scripts/feast/AdditionalActionData.lua` for the 13 jobs in `AdditionalJobs.lua` |
-| Action effects | `Engine.lua` (WHM), `Jobs.lua` (BLM, SAM, PLD, WAR, DRG), `AdditionalJobs.lua` (the rest) |
-| Combos and procs | `M.resolve` in `Jobs.lua` / `AdditionalJobs.lua` |
-| Role actions | `roles` in `Jobs.lua` (tank, melee, caster, healer) and `AdditionalJobs.lua` (job → role, plus physical ranged); mirrored in the HUD's `FeastActionMenu.RoleActions` |
-| Job gauge | player fields, `M.job_gauge`, and the HUD's `NativeJobGaugeData` / `JobGaugeManagerSync` |
+| Action metadata (ID, name, icon, cast, recast, groups, range, MP) | `resources/feast-actions.json` (all jobs); also inline in the job file (PLD, WAR, DRG, BLM, SAM) or `resources/scripts/feast/jobs/ActionData.lua` (the others) |
+| Action effects | `resources/scripts/feast/jobs/<Job>.lua`, one file per job (White Mage: `Engine.lua`) |
+| Combos and procs | `combos` / `chain` and `resolve` in the job's `define_job` |
+| Role actions | `jobs/Roles.lua` (each role's list and actions; a job's role is in its `define_job`); mirrored in the HUD's `FeastActionMenu.RoleActions` |
+| Job gauge | player fields, the job's `gauge` function, and the HUD's `NativeJobGaugeData` / `JobGaugeManagerSync` |
 | Medal limit | `rules::medal_limit` (server) and `Participant.MedalCapacity` (HUD) |
 
 ## How faithful the kits are
@@ -33,7 +33,9 @@ describe actions in words, so some details had to be chosen:
   missing-HP bonuses are linear; the guides give only the end points.
 - **Assists.** Ninja and Dark Knight cooldown resets count anyone who damaged
   the target in the last ten seconds.
-- **No line of sight or collision** for dashes and knockbacks.
+- **Line of sight and forced movement use the arena navmesh.** Static
+  obstacles in the mesh block casts and ground placement and clip dashes
+  and knockbacks. See [Known gaps](known-gaps.md) for the limits of the trace.
 - **Status icons** are Status sheet rows chosen by name and description
   (see below). A row that looks right may still differ from the one the
   Feast used, and many animations have not been checked in game.
@@ -75,14 +77,15 @@ stacks of the statuses listed in `stacked_icons`.
 Say Sidewinder should deal more damage to targets below half HP and you want
 to change it.
 
-1. **Find it.** Search the Lua for its key (`'sidewinder'`). Keys are the
-   action's English name in lower case with underscores; the catalog has the
-   key for every ID.
+1. **Find it.** Open the job's file (`jobs/Bard.lua`) and search for its key
+   (`"sidewinder"`). Keys are the action's English name in lower case with
+   underscores; the catalog has the key for every ID. Role actions are in
+   `jobs/Roles.lua`.
 2. **Read the guide text.** The catalog's `description` is the archived
    tooltip. Older tooltips are in `tools/feast-assets/historical-job-sources.json`.
-3. **Change the effect function.** Use the helpers: the engine's are in
-   `M.internal` (`damage`, `heal`, `buff`, `has`, `allies`, `enemies`, ...),
-   and each job file defines a few more at its top (`gain`, `shape`, `chain`,
+3. **Change the effect function.** Use the helpers, which every job file has
+   in scope: the engine's (`damage`, `heal`, `buff`, `has`, `allies`,
+   `enemies`, ...) and those in `jobs/Common.lua` (`gain`, `area`, `chain`,
    `require_resource`, ...):
 
    | Helper | Does |
@@ -91,27 +94,30 @@ to change it.
    | `heal(a, b, n)` | Heals through healing modifiers. |
    | `buff(a, b, name, seconds, potency)` | Adds a status (a heal-over-time if `potency`). |
    | `has(id, name)` | Whether a status is active. |
-   | `area(a, b, radius, n, extra)` / `shape(...)` / `cone(...)` | Damage every enemy in an area, line or cone. |
+   | `area(a, b, radius, n, extra)` / `line(a, b, r, n, extra)` / `cone(a, b, r, n, extra)` | Damage every enemy in a circle, line or cone. |
    | `allies(a, center, r)`, `enemies(a, center, r)` | Living actors around a point. |
    | `gain(a, key, n, cap)` | Change a job resource. |
-   | `move(a, x, y, z)`, `step(a, n)` | Move an actor. |
-   | `combo(a, key)`, `setcombo(a, key)` | Combo tracking. |
-   | `require_resource(key, n)`, `require_buff(key)` | Ready-made `check` functions. |
+   | `move(a, x, y, z)`, `step(a, n)`, `knockback(a, b, n)` | Move an actor. |
+   | `in_combo(a, key)`, `set_combo(a, key)`, `end_combo(a)` | Combo tracking. |
+   | `require_resource(key, n)`, `require_buff(key)`, `bound` | Ready-made `check` functions. |
 
-4. **Make buffs matter.** A new status only does something if a hook reads
-   it: add it to `M.outgoing` (damage dealt), `M.incoming` (damage taken),
-   `M.effective` (cast/recast/MP), `M.healing_received` or `M.immune`.
+4. **Make buffs matter.** A new status only does something if something
+   reads it. Register that in the job file, after its `define_job`:
+   `damage_dealt("name", 1.1)`, `damage_taken("name", 0.9)`,
+   `healing_received`, `modify_action` (cast/recast/MP), `immune_to_cc`,
+   `after_damage`, `when_hit` (counters), `on_tick`, ... (all listed in
+   `Common.lua`). A shield needs its name in `SHIELDS` in `Common.lua`.
 5. **Show it.** Add the status to `M.status_icons` in `Engine.lua` with its
    Status sheet row ID. See [Status icons](#status-icons).
 6. **Test it** in `resources/tests/feast_all_jobs.lua` (or `feast_jobs.lua`
-   for the five jobs in `Jobs.lua`): set up actors, use the action, check HP
-   and statuses. Then `cargo test -p kawari-world feast`.
+   for Paladin, Warrior, Dragoon, Black Mage and Samurai): set up actors, use
+   the action, check HP and statuses. Then `cargo test -p kawari-world feast`.
 7. **Try it in game.** Script changes apply at the next match: `!feast
    restart` after a result, or leave and re-enter.
 
 If you change an action's numbers (cast time, recast, range), change them in
-**both** `feast-actions.json` and the Lua definition (for the 13 jobs in
-`AdditionalJobs.lua`, in `AdditionalActionData.lua` instead). The HUD tells the
+**both** `feast-actions.json` and the Lua definition (for jobs defined with
+`action("key", ...)`, in `jobs/ActionData.lua` instead). The HUD tells the
 client the catalog's timings; if they disagree with the server's, the
 client's recast sweep will not match what the server enforces. Rebuild the
 HUD after changing the JSON.
@@ -122,9 +128,10 @@ A button that turns into something else (Raiden Thrust → Full Thrust) is two
 actions plus a rule:
 
 1. Define both actions; the second usually has `combo=true` and a `check`
-   requiring the first (`chain` in `AdditionalJobs.lua` does this for you).
-2. In `M.resolve`, return the second key when the first is the player's last
-   combo action.
+   requiring the first (`chain` does this for you).
+2. For a combo, list it in the job's `define_job{combos=...}` (`chain`
+   registers its own). For a proc, return the second key from the job's
+   `resolve` function when it applies.
 3. Add the second key to `Derived` in the HUD's `FeastJobActions.cs`, so it
    gets no button of its own. The server's hotbar records swap the icon.
 
@@ -139,12 +146,14 @@ a kit, but the steps are the same for any job.
 2. **Catalog.** Add a record per action to `resources/feast-actions.json`,
    with `job`, a unique `key`, the row `id`, and the timing fields. `group`
    and `secondary` are zero-based cooldown groups (57 is the GCD).
-3. **Engine.** Add the actions in a job file (follow `AdditionalJobs.lua`:
-   `action(key, effect, extra)` with metadata in `AdditionalActionData.lua`),
-   resources in `M.reset_job`, ticking in `M.advance_job`, combos in
-   `M.resolve`, a gauge in `M.job_gauge`, a basic rotation in
-   `M.bot_action`, and the job's role in the `roles` table. Add its adrenaline
-   rush to the role's list and to the table in `M.party_actions`.
+3. **Engine.** Copy a similar job's file in `resources/scripts/feast/jobs/`
+   and add it to `FILES` in `jobs/init.lua`. It holds the actions
+   (`action(key, {check=..., run=function(a,b) ... end})`, with metadata in
+   `jobs/ActionData.lua`) and a `define_job{...}` with the job's role,
+   resources, combos and procs (`resolve`), ticking (`advance`) and gauge;
+   the comment above `define_job` in `Common.lua` lists every field. The role
+   gives it its role actions and adrenaline rush; also add the rush to the
+   table in `M.party_actions` (`Engine.lua`).
 4. **Server.** Add the job ID to `feast::JOBS` (`server/feast/mod.rs`) and to
    `rules::medal_limit`.
 5. **HUD.** Add the job to `FeastJobActions.Supports`, `Participant`

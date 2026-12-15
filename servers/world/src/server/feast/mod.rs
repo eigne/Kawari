@@ -41,11 +41,13 @@ mod actions;
 pub mod arena;
 pub mod combat;
 mod commands;
+pub(super) mod den;
 mod director;
 mod effects;
 mod lobby;
 mod practice;
 pub mod rules;
+mod scoreboard;
 mod supplies;
 
 pub use commands::{command, is_match_command};
@@ -79,6 +81,8 @@ pub struct FeastState {
     pub arena: Option<arena::Arena>,
     /// Practice dummies, by actor.
     pub practice: HashMap<ObjectId, practice::PracticeActor>,
+    /// The Wolves' Den target dummies.
+    pub(super) den_dummies: Vec<ObjectId>,
     /// Teams and host, kept across the matches of this instance.
     pub lobby: lobby::Lobby,
     /// When each KO'd player may return.
@@ -91,15 +95,32 @@ pub struct FeastState {
 
 /// Runs one world tick of the arena: match, combat engine, then practice dummies.
 pub fn tick(instance: &mut Instance, network: &Arc<Mutex<NetworkState>>) {
+    if !in_arena(instance) {
+        return;
+    }
     arena::tick(instance, network);
     combat::tick(instance, network);
     practice::tick(instance, network);
+}
+
+/// Finishes casts that are due. The world tick is 500 ms, which would add up to
+/// half a second to every cast; the server calls this much more often.
+pub fn cast_tick(instance: &mut Instance, network: &Arc<Mutex<NetworkState>>) {
+    if !in_arena(instance) && !den::in_den(instance) {
+        return;
+    }
+    combat::cast_tick(instance, network);
 }
 
 /// Sends `message` to one player as a system notice (ignores empty messages).
 pub fn notice(network: &Arc<Mutex<NetworkState>>, id: ObjectId, message: String) {
     if message.is_empty() {
         return;
+    }
+    // Refusals, "executed" and "Cast interrupted." all pass through here.
+    // HUD data frames (KFEAST...) are sent several times a second; skip them.
+    if !message.starts_with("KFEAST") {
+        tracing::info!(player = id.0, %message, "Feast notice");
     }
     network.lock().send_to_by_actor_id(
         id,

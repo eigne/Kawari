@@ -13,6 +13,7 @@
 //! rebuild.
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
+use glam::Vec3A;
 use kawari::{
     common::{CharacterMode, ObjectId, Position},
     ipc::zone::{ActionRequest, ActionType, ActorControlCategory},
@@ -34,12 +35,13 @@ use crate::{
     },
 };
 
-/// The engine scripts, in load order. Engine.lua returns the engine table
-/// (with White Mage built in); each job file returns a function that adds
-/// its jobs to it.
-const SCRIPTS: [&str; 3] = ["Engine.lua", "Jobs.lua", "AdditionalJobs.lua"];
-/// Native action metadata for AdditionalJobs.lua, generated from the catalog.
-const ACTION_DATA: &str = "AdditionalActionData.lua";
+/// Returns the engine table, with White Mage built in.
+const ENGINE: &str = "Engine.lua";
+/// Returns a function that adds every other job to the engine, loading the
+/// files in jobs/ itself.
+const JOBS: &str = "jobs/init.lua";
+/// Native action metadata for the job files, generated from the catalog.
+const ACTION_DATA: &str = "jobs/ActionData.lua";
 /// ActionRequest's target when nothing is targeted.
 const NO_TARGET: u32 = 0xE000_0000;
 
@@ -67,12 +69,17 @@ struct ActorSnapshot {
     job: u8,
     /// An enemy NPC is targeting this actor.
     combat: bool,
+    practice: bool,
     invulnerable: bool,
     native_statuses: Vec<u16>,
+    // Lua treats an absent key as nil, but mlua's serialized null is truthy.
+    #[serde(skip_serializing_if = "Option::is_none")]
     match_team: Option<&'static str>,
     /// False before the match starts or when the player's job changed.
     match_active: bool,
     match_culling: u8,
+    /// A Wolves' Den sparring dummy that attacks players in melee range.
+    attacker: bool,
 }
 
 fn read_script(name: &str) -> mlua::Result<Vec<u8>> {
@@ -92,25 +99,26 @@ fn read_script(name: &str) -> mlua::Result<Vec<u8>> {
         .map_err(|error| mlua::Error::external(format!("{}: {error}", path.display())))
 }
 
+fn load_script(lua: &Lua, name: &str) -> mlua::Result<mlua::chunk::Chunk<'static>> {
+    Ok(lua
+        .load(read_script(name)?)
+        .set_name(format!("@feast/{name}")))
+}
+
+/// Adds every job in jobs/ to `engine`.
+fn install_jobs(lua: &Lua, engine: &Table) -> mlua::Result<()> {
+    let data: Table = load_script(lua, ACTION_DATA)?.eval()?;
+    let read = lua.create_function(|lua, name: String| lua.create_string(read_script(&name)?))?;
+    load_script(lua, JOBS)?
+        .eval::<Function>()?
+        .call((engine.clone(), data, read))
+}
+
 impl CombatEngine {
     pub fn new() -> mlua::Result<Self> {
         let lua = Lua::new();
-        let mut engine: Option<Table> = None;
-        for name in SCRIPTS {
-            let chunk = lua
-                .load(read_script(name)?)
-                .set_name(format!("@feast/{name}"));
-            match &engine {
-                None => engine = Some(chunk.eval()?),
-                Some(engine) if name == "AdditionalJobs.lua" => {
-                    let data: Table = lua.load(read_script(ACTION_DATA)?).eval()?;
-                    chunk
-                        .eval::<Function>()?
-                        .call::<()>((engine.clone(), data))?
-                }
-                Some(engine) => chunk.eval::<Function>()?.call::<()>(engine.clone())?,
-            }
-        }
+        let engine: Table = load_script(&lua, ENGINE)?.eval()?;
+        install_jobs(&lua, &engine)?;
         lua.globals().set("feast", engine)?;
         Ok(Self {
             lua,
@@ -138,16 +146,43 @@ impl CombatEngine {
     }
 
     /// Syncs the world, calls the engine function `name`, and returns its
-    /// result together with the events it produced.
+    /// result together with the events it produced. Geometry callbacks borrow
+    /// this instance's navmesh only for the duration of the call.
     fn run<R: FromLuaMulti>(
         &self,
         instance: &Instance,
         name: &str,
         args: impl IntoLuaMulti,
     ) -> mlua::Result<(R, Vec<Event>)> {
-        self.sync(instance)?;
-        let result = self.function(name)?.call(args)?;
-        Ok((result, self.drain()?))
+        self.lua.scope(|scope| {
+            let engine = self.lua.globals().get::<Table>("feast")?;
+            if instance.navmesh.is_available() {
+                let trace = scope.create_function(
+                    |_, (sx, sy, sz, x, y, z): (f32, f32, f32, f32, f32, f32)| {
+                        let start = Vec3A::new(sx, sy, sz);
+                        let end = Vec3A::new(x, y, z);
+                        let Some((point, reached)) = instance.navmesh.trace_surface(start, end)
+                        else {
+                            return Ok((sx, sy, sz, false));
+                        };
+                        Ok((
+                            point.x,
+                            point.y,
+                            point.z,
+                            reached && (point.y - y).abs() <= 2.5,
+                        ))
+                    },
+                )?;
+                engine.set("trace_surface", trace)?;
+            }
+            let result = (|| {
+                self.sync(instance)?;
+                let result = self.function(name)?.call(args)?;
+                Ok((result, self.drain()?))
+            })();
+            engine.set("trace_surface", mlua::Value::Nil)?;
+            result
+        })
     }
 
     /// Job gauge for the HUD: `[job, resource, ...]`, see `director.rs`.
@@ -155,8 +190,9 @@ impl CombatEngine {
         self.function("job_gauge")?.call(id)
     }
 
-    /// Each hotbar action as (base ID, ID it currently becomes, cast ms, recast ms).
-    pub fn hotbar(&self, id: u32) -> mlua::Result<Vec<(u16, u16, u16, u16)>> {
+    /// Each hotbar action as (base ID, ID it currently becomes, cast ms,
+    /// recast ms, 1 if the engine would refuse it whatever the target).
+    pub fn hotbar(&self, id: u32) -> mlua::Result<Vec<(u16, u16, u16, u16, u8)>> {
         self.lua.from_value(self.function("hotbar")?.call(id)?)
     }
 
@@ -208,6 +244,7 @@ impl CombatEngine {
 
 fn actor_snapshots(instance: &Instance) -> Vec<ActorSnapshot> {
     let arena = instance.feast.arena.as_ref();
+    let den = super::den::in_den(instance);
     instance
         .actors
         .iter()
@@ -221,6 +258,9 @@ fn actor_snapshots(instance: &Instance) -> Vec<ActorSnapshot> {
                 _ => return None,
             };
             let s = actor.get_common_spawn();
+            if den && !instance.feast.den_dummies.contains(id) && !super::den::can_practice(instance, *id) {
+                return None;
+            }
             let combat = instance.actors.values().any(|enemy| {
                 matches!(enemy,
                     NetworkedActor::Npc { navmesh_target: Some(NpcTarget::Actor(target)), spawn, .. }
@@ -238,16 +278,20 @@ fn actor_snapshots(instance: &Instance) -> Vec<ActorSnapshot> {
                 rotation: s.rotation,
                 player,
                 job: s.class_job,
-                combat,
+                combat: combat || den && player,
+                practice: den,
                 invulnerable,
-                match_team: arena
-                    .and_then(|a| a.rules.players.get(&id.0))
-                    .map(|p| p.team.name()),
+                match_team: if den {
+                    Some(if player { "fang" } else { "claw" })
+                } else {
+                    arena.and_then(|a| a.rules.players.get(&id.0)).map(|p| p.team.name())
+                },
                 match_active: !player || super::arena::can_act(instance, *id),
                 match_culling: actor
                     .status_effects()
                     .and_then(|s| s.get(994))
                     .map_or(0, |s| s.param as u8),
+                attacker: den && super::den::is_sparring_dummy(instance, *id),
                 native_statuses: actor
                     .status_effects()
                     .map(|effects| effects.data().iter().map(|s| s.effect_id).collect())
@@ -277,7 +321,17 @@ fn cancel_native_cast(network: &Arc<Mutex<NetworkState>>, actor: ObjectId, actio
 fn accepted(events: &[Event], actor: ObjectId) -> bool {
     events
         .iter()
-        .any(|event| event.actor == actor.0 && matches!(event.kind.as_str(), "cast" | "animation"))
+        .any(|event| {
+            event.actor == actor.0 && matches!(event.kind.as_str(), "cast" | "animation" | "queued")
+        })
+}
+
+fn can_act(instance: &Instance, actor: ObjectId) -> bool {
+    if super::den::in_den(instance) {
+        super::den::can_practice(instance, actor)
+    } else {
+        super::arena::can_act(instance, actor)
+    }
 }
 
 /// Handles an ActionRequest from a player's hotbar inside the arena. The
@@ -288,11 +342,15 @@ pub fn native_action(
     actor: ObjectId,
     request: &ActionRequest,
 ) {
-    if !super::arena::can_act(instance, actor) {
+    if !can_act(instance, actor) {
         super::notice(
             network,
             actor,
-            "Feast combat is closed: wait for the countdown, or join the next match. Jobs are locked during a match.".into(),
+            if super::den::in_den(instance) {
+                "Use Feast actions near the practice dummy on the Wolves' Den training dock.".into()
+            } else {
+                "Feast combat is closed: wait for the countdown, or join the next match. Jobs are locked during a match.".into()
+            },
         );
         cancel_native_cast(network, actor, request.action_id);
         return;
@@ -306,6 +364,13 @@ pub fn native_action(
         NO_TARGET => 0,
         id => id,
     };
+    tracing::info!(
+        player = actor.0,
+        action_id = request.action_id,
+        action = action.map_or("?", |a| a.key.as_str()),
+        target,
+        "Feast action request"
+    );
     let result = (|| -> mlua::Result<(String, Vec<Event>)> {
         let engine = instance
             .feast
@@ -376,7 +441,7 @@ pub fn command(
     actor: ObjectId,
     text: &str,
 ) {
-    if !super::in_arena(instance) {
+    if !super::in_arena(instance) && !super::den::can_practice(instance, actor) {
         super::notice(
             network,
             actor,
@@ -412,17 +477,24 @@ pub fn command(
     }
 }
 
-/// Ground-targeted actions (Soten, Shukuchi, Cometeor). The HUD catches the
-/// client's ground cursor and sends `!feast ground <id> <x> <y> <z>`, since
-/// the location-action packet is not implemented. The engine checks range.
+/// Ground-targeted actions (Soten, Shukuchi, Cometeor). The location-action
+/// packet is not decoded, so the HUD also sends `!feast ground <id> <x> <y> <z>
+/// <sequence>`. The engine checks range.
+///
+/// `sequence` is the client's own request for the action: the client has
+/// already started its recast and, for a cast (Cometeor), its cast bar and
+/// casting animation, as for a hotbar action. The result acknowledges that
+/// request (at once for the instant dashes) and a refusal cancels it.
+/// Without one (an older HUD) the client started nothing.
 pub fn ground_action(
     instance: &mut Instance,
     network: &Arc<Mutex<NetworkState>>,
     actor: ObjectId,
     action_id: u32,
     position: [f32; 3],
+    sequence: Option<u16>,
 ) {
-    if !super::arena::can_act(instance, actor) || !position.iter().all(|v| v.is_finite()) {
+    if !can_act(instance, actor) || !position.iter().all(|v| v.is_finite()) {
         return;
     }
     let Some(action) = actions::by_id(action_id) else {
@@ -442,11 +514,35 @@ pub fn ground_action(
         Ok(reply) => reply,
         Err(error) => {
             tracing::warn!(%error, "Feast ground action failed");
+            if sequence.is_some() {
+                cancel_native_cast(network, actor, action_id);
+            }
             return;
         }
     };
-    // Unlike hotbar actions, the client did not start this recast itself.
-    if accepted(&events, actor)
+    if let Some(sequence) = sequence {
+        if accepted(&events, actor) {
+            let request = ActionRequest {
+                action_id,
+                action_type: ActionType::Action,
+                sequence,
+                ..Default::default()
+            };
+            instance
+                .feast
+                .combat
+                .as_mut()
+                .unwrap()
+                .native_requests
+                .insert(actor, request);
+        } else {
+            cancel_native_cast(network, actor, action_id);
+        }
+    }
+    // Without a sequence, the client did not start this recast itself.
+    let engine = instance.feast.combat.as_ref().unwrap();
+    if sequence.is_none()
+        && accepted(&events, actor)
         && let Some(group) = actions::cooldown_group(&action.key)
         && let Ok((elapsed, total)) = engine.recast(actor, &action.key)
     {
@@ -467,7 +563,8 @@ pub fn ground_action(
 /// Advances the engine to now: finishes casts, ticks statuses and gauges.
 /// Also turns Feast rules on for players who just arrived.
 pub fn tick(instance: &mut Instance, network: &Arc<Mutex<NetworkState>>) {
-    if !super::in_arena(instance) {
+    let den = super::den::in_den(instance);
+    if !super::in_arena(instance) && !den {
         return;
     }
     let arrivals: Vec<_> = instance
@@ -475,6 +572,7 @@ pub fn tick(instance: &mut Instance, network: &Arc<Mutex<NetworkState>>) {
         .iter()
         .filter(|(id, actor)| {
             matches!(actor, NetworkedActor::Player { .. })
+                && (!den || super::den::can_practice(instance, **id))
                 && super::is_feast_job(actor.get_common_spawn().class_job)
                 && !instance
                     .feast
@@ -496,9 +594,25 @@ pub fn tick(instance: &mut Instance, network: &Arc<Mutex<NetworkState>>) {
     }
 }
 
+/// Runs `tick` only when a cast is due to finish or be interrupted.
+pub fn cast_tick(instance: &mut Instance, network: &Arc<Mutex<NetworkState>>) {
+    let due = instance.feast.combat.as_ref().is_some_and(|engine| {
+        engine
+            .function("cast_due")
+            .and_then(|f| f.call::<bool>(engine.now()))
+            .unwrap_or(false)
+    });
+    if due {
+        tick(instance, network);
+    }
+}
+
 /// Lets the engine modify damage from outside it (scripted NPC actions,
 /// training dummies): buffs, debuffs, shields and invulnerability.
 pub fn adjust_damage(instance: &Instance, source: ObjectId, target: ObjectId, amount: u16) -> u16 {
+    if super::den::in_den(instance) {
+        return amount;
+    }
     let Some(engine) = instance.feast.combat.as_ref() else {
         return amount;
     };
@@ -542,24 +656,11 @@ mod tests {
     /// `make_engine()` (a White Mage-only engine) and `install_jobs(engine)`.
     fn lua_test_harness() -> Lua {
         let lua = Lua::new();
-        let load = |name: &str| {
-            lua.load(read_script(name).unwrap())
-                .into_function()
-                .unwrap()
-        };
-        lua.globals()
-            .set("make_engine", load("Engine.lua"))
-            .unwrap();
-        lua.globals().set("load_jobs", load("Jobs.lua")).unwrap();
-        lua.globals()
-            .set("load_additional_jobs", load("AdditionalJobs.lua"))
-            .unwrap();
-        lua.globals()
-            .set("load_action_data", load(ACTION_DATA))
-            .unwrap();
-        lua.load("function install_jobs(m) load_jobs()(m); load_additional_jobs()(m, load_action_data()) end")
-        .exec()
-        .unwrap();
+        let make_engine = load_script(&lua, ENGINE).unwrap().into_function().unwrap();
+        let install =
+            lua.create_function(|lua, engine: Table| install_jobs(lua, &engine)).unwrap();
+        lua.globals().set("make_engine", make_engine).unwrap();
+        lua.globals().set("install_jobs", install).unwrap();
         lua
     }
 
@@ -605,8 +706,178 @@ mod tests {
     }
 
     #[test]
+    fn enables_feast_rules_without_an_assigned_team() {
+        let (instance, _) = arena(&[1]);
+        let engine = instance.feast.combat.as_ref().unwrap();
+        let (reply, _) = engine
+            .run::<String>(&instance, "command", (1, "on", NO_TARGET, engine.now()))
+            .unwrap();
+
+        assert!(reply.starts_with("Feast rules enabled (team fang)."));
+        assert!(engine.enabled(ObjectId(1)));
+    }
+
+    #[test]
+    fn feast_combat_checks_the_navmesh_for_sight_and_movement() {
+        use crate::{Navmesh, NavmeshParams, NavmeshTile};
+        use recastnavigation_sys::{dtCreateNavMeshData, dtFree, dtNavMeshCreateParams};
+        use std::{
+            ptr::{null, null_mut},
+            slice::from_raw_parts,
+        };
+
+        // Two walkable rectangles with an impassable gap between x=10 and x=14.
+        let vertices = [
+            0, 0, 0, 0, 0, 10, 10, 0, 10, 10, 0, 0, 14, 0, 0, 14, 0, 10, 24, 0, 10, 24, 0, 0,
+        ];
+        let polygons = [
+            0, 1, 2, 3, 0xffff, 0xffff, 0xffff, 0xffff, 4, 5, 6, 7, 0xffff, 0xffff, 0xffff, 0xffff,
+        ];
+        let mut params = dtNavMeshCreateParams {
+            verts: vertices.as_ptr(),
+            vertCount: 8,
+            polys: polygons.as_ptr(),
+            polyFlags: [1, 1].as_ptr(),
+            polyAreas: [0, 0].as_ptr(),
+            polyCount: 2,
+            nvp: 4,
+            detailMeshes: null(),
+            detailVerts: null(),
+            detailVertsCount: 0,
+            detailTris: null(),
+            detailTriCount: 0,
+            offMeshConVerts: null(),
+            offMeshConRad: null(),
+            offMeshConFlags: null(),
+            offMeshConAreas: null(),
+            offMeshConDir: null(),
+            offMeshConUserID: null(),
+            offMeshConCount: 0,
+            userId: 0,
+            tileX: 0,
+            tileY: 0,
+            tileLayer: 0,
+            bmin: [0.0; 3],
+            bmax: [24.0, 1.0, 10.0],
+            cs: 1.0,
+            ch: 1.0,
+            walkableHeight: 2.0,
+            walkableRadius: 0.0,
+            walkableClimb: 0.0,
+            buildBvTree: true,
+        };
+        let mut data = null_mut();
+        let mut size = 0;
+        let data = unsafe {
+            assert!(dtCreateNavMeshData(&mut params, &mut data, &mut size));
+            let buffer = from_raw_parts(data, size as usize).to_vec();
+            dtFree(data.cast());
+            buffer
+        };
+        let mesh = Navmesh::new(
+            TERRITORY,
+            NavmeshParams {
+                tile_width: 24.0,
+                tile_height: 10.0,
+                max_tiles: 1,
+                max_polys: 2,
+                ..Default::default()
+            },
+            vec![NavmeshTile { data }],
+        );
+        let (mut instance, network) = arena(&[1, 2, 3]);
+        instance.navmesh = Navmesh::from_existing(&mesh.write_to_buffer().unwrap()).unwrap();
+        let place = |instance: &mut Instance, id, job, x| {
+            let actor = instance
+                .find_actor_mut(ObjectId(id))
+                .unwrap()
+                .get_common_spawn_mut();
+            actor.position = Position(Vec3A::new(x, 0.0, 5.0));
+            actor.class_job = job;
+            actor.rotation = -std::f32::consts::FRAC_PI_2;
+        };
+        place(&mut instance, 1, 24, 6.0);
+        place(&mut instance, 2, 24, 8.0);
+        place(&mut instance, 3, 30, 6.0);
+        let run = |instance: &Instance, id, action, target, time| {
+            instance
+                .feast
+                .combat
+                .as_ref()
+                .unwrap()
+                .run::<String>(instance, "command", (id, action, target, time))
+                .unwrap()
+        };
+        for id in 1..=3 {
+            run(&instance, id, "on", 0, 0.0);
+        }
+        let (reply, events) = run(&instance, 1, "cure2", 2, 0.0);
+        assert!(reply.starts_with("Casting Feast cure2"));
+        assert!(events.iter().any(|event| event.kind == "cast"));
+
+        place(&mut instance, 2, 24, 16.0);
+        let engine = instance.feast.combat.as_ref().unwrap();
+        let (_, events) = engine.run::<()>(&instance, "advance", 2.0).unwrap();
+        assert!(events.iter().any(|event| event.kind == "cancel"));
+        assert!(!events.iter().any(|event| event.kind == "heal"));
+        assert_eq!(
+            run(&instance, 1, "cure2", 2, 2.0).0,
+            "Target is out of line of sight."
+        );
+        let (_, events) = run(&instance, 1, "assize", 1, 2.0);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "hp" && event.target == 1)
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event.kind == "hp" && event.target == 2)
+        );
+
+        let (reply, events) = engine
+            .run::<String>(
+                &instance,
+                "ground_command",
+                (3, "shukuchi", 16.0, 0.0, 5.0, 2.0),
+            )
+            .unwrap();
+        assert_eq!(reply, "Target is out of line of sight.");
+        assert!(events.is_empty());
+        let (_, events) = engine
+            .run::<String>(
+                &instance,
+                "ground_command",
+                (3, "shukuchi", 8.0, 0.0, 5.0, 2.0),
+            )
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == "move" && event.x == 8.0)
+        );
+
+        place(&mut instance, 3, 22, 6.0);
+        let (_, events) = run(&instance, 3, "elusive_jump", 3, 3.0);
+        apply(&mut instance, &network, events);
+        let position = instance
+            .find_actor(ObjectId(3))
+            .unwrap()
+            .get_common_spawn()
+            .position
+            .0;
+        assert!((9.9..10.0).contains(&position.x), "{position:?}");
+    }
+
+    #[test]
     fn white_mage_lua_rules() {
         assert!(run_lua_test("feast_white_mage.lua") >= 25);
+    }
+
+    #[test]
+    fn den_sparring_dummies_follow_sleep_and_slow() {
+        assert!(run_lua_test("feast_den_sparring.lua") >= 12);
     }
 
     #[test]
@@ -639,7 +910,14 @@ mod tests {
             .load("feast.sync({{id=1,job=25,player=true,hp=10000,max_hp=10000,mp=10000,x=0,y=0,z=0}},0); feast.command(1,'on',0,0)")
             .exec()
             .unwrap();
-        assert!(engine.hotbar(1).unwrap().contains(&(8862, 8862, 0, 2400)));
+        let hotbar = engine.hotbar(1).unwrap();
+        // 8862 needs Astral Fire or Umbral Ice, so it is flagged until then.
+        assert!(hotbar.contains(&(8862, 8862, 0, 2400, 1)));
+        // Additional actions outside the loadout (Drain and Addle by default)
+        // are flagged, so the HUD never starts an animation the server refuses.
+        let blocked = |id: u16| hotbar.iter().find(|a| a.0 == id).unwrap().4;
+        assert_eq!(blocked(17683), 0); // Drain
+        assert_eq!(blocked(17685), 1); // Swiftcast
         assert_eq!(engine.job_gauge(1).unwrap()[0], 25);
         engine
             .lua
@@ -863,6 +1141,62 @@ mod tests {
         assert_eq!(hp(&instance, 1), 1000);
         event.message = "unknown".into();
         assert!(presentation(&instance, &event).is_none());
+    }
+
+    #[test]
+    fn ground_cast_and_impact_use_the_selected_position() {
+        let (instance, _) = arena(&[1]);
+        let position = Position(Vec3A::new(6.0, 1.0, -3.0));
+        let mut event = Event {
+            kind: "cast".into(),
+            actor: 1,
+            target: 1,
+            message: "cometeor".into(),
+            amount: 2000,
+            ground_targeted: true,
+            x: position.0.x,
+            y: position.0.y,
+            z: position.0.z,
+            ..Default::default()
+        };
+        assert!(matches!(presentation(&instance, &event),
+            Some(ServerZoneIpcData::ActorCast { position: point, .. }) if point == position));
+        event.kind = "animation".into();
+        assert!(matches!(presentation(&instance, &event),
+            Some(ServerZoneIpcData::AoeEffect8(result)) if result.position == position && result.effect_count == 0));
+    }
+
+    #[test]
+    fn damage_over_time_keeps_the_modifiers_it_was_applied_with() {
+        let engine = CombatEngine::new().unwrap();
+        let tick: u32 = engine
+            .lua
+            .load(
+                r#"
+                local function actor(id, team)
+                    return {id=id, hp=50000, max_hp=50000, mp=10000, x=0, y=0, z=id,
+                        rotation=0, player=true, job=25, combat=false, practice=false,
+                        invulnerable=false, native_statuses={}, match_team=team,
+                        match_active=true, match_culling=0}
+                end
+                feast.sync({actor(1, "fang"), actor(2, "claw")}, 0)
+                feast.command(1, "on", 1, 0); feast.command(2, "on", 2, 0)
+                feast.command(1, "fire", 2, 0)
+                feast.command(1, "thunder", 2, 2.5)
+                -- Astral Fire ends before the first tick.
+                feast.actors[1].statuses.astral_fire = nil
+                feast.drain()
+                feast.advance(5.6)
+                for _, e in ipairs(feast.drain()) do
+                    if e.kind == "damage" and e.target == 2 then return e.amount end
+                end
+                return 0
+                "#,
+            )
+            .eval()
+            .unwrap();
+        // 400 potency with the +20% Astral Fire present when Thunder landed.
+        assert_eq!(tick, 480);
     }
 
     #[test]

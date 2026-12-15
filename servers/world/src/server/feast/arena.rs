@@ -49,6 +49,7 @@ pub struct Arena {
     started: Instant,
     pub rules: Match,
     pub supplies: super::supplies::Supplies,
+    pub(super) scoreboard: super::scoreboard::Scoreboard,
     /// Medal pile object for each `rules.drops` entry.
     medal_piles: BTreeMap<u32, ObjectId>,
     /// Picked-up piles still playing their pickup animation, until a deadline.
@@ -71,6 +72,7 @@ impl Arena {
             started: Instant::now(),
             rules,
             supplies: Default::default(),
+            scoreboard: Default::default(),
             medal_piles: BTreeMap::new(),
             fading: BTreeMap::new(),
             empty_since: None,
@@ -85,6 +87,10 @@ impl Arena {
     /// Seconds since this arena started; the clock `rules` runs on.
     pub fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
+    }
+
+    pub fn record_death(&mut self, actor: ObjectId) {
+        self.scoreboard.record_death(self.rules.phase, actor.0);
     }
 
     /// Removes every object this match spawned.
@@ -305,6 +311,9 @@ pub fn tick(instance: &mut Instance, network: &Arc<Mutex<NetworkState>>) {
         ));
     }
     arena.rules.step(now, &inputs);
+    if previous_phase == Phase::Countdown && arena.rules.phase != Phase::Countdown {
+        arena.scoreboard.capture_roster(instance, &arena.rules);
+    }
     if started
         || previous_phase != arena.rules.phase && !matches!(arena.rules.phase, Phase::Finished(_))
     {
@@ -337,7 +346,7 @@ pub fn tick(instance: &mut Instance, network: &Arc<Mutex<NetworkState>>) {
         }
     }
     if now >= arena.next_director_snapshot {
-        super::director::send(instance, &arena.rules, now, &mut network.lock());
+        super::director::send(instance, &arena, now, &mut network.lock());
         arena.next_director_snapshot = now + DIRECTOR_INTERVAL;
     }
     instance.feast.arena = Some(arena);

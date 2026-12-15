@@ -1,0 +1,10 @@
+[Unit]
+Description=Deploy latest Kawari master revision
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/kawari-update
+TimeoutStartSec=45min
+Nice=5

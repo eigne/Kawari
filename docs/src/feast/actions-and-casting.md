@@ -34,7 +34,7 @@ from the server's live records:
 
 | Client function | HUD answer |
 |---|---|
-| `GetActionStatus` | Can it be used now? No outside a running match, without the needed adrenaline or lilies (`FeastResources`), while casting, or while recasting (with charges counted). Everything else is left to the server. |
+| `GetActionStatus` | Can it be used now? No outside a running match, without the needed adrenaline or lilies (`FeastResources`), while casting, while recasting (with charges counted), or while the server's hotbar record flags it (see below). Target checks such as range are left to the server. |
 | `GetSpellIdForAction` | What the button is now: a combo's next step or a proc (from the server's hotbar records, see below). |
 | `GetAdjustedCastTime`, `GetAdjustedRecastTime` | Cast and recast from the server's hotbar records, or the catalog. |
 | `GetRecastGroup`, `GetAdditionalRecastGroup` | The catalog's cooldown groups, so the right buttons sweep together (the GCD is group 57). |
@@ -51,6 +51,12 @@ for every button: its ID, what it currently becomes, and its current cast and
 recast in milliseconds (`M.hotbar`). The HUD uses these to swap icons and
 spell IDs and to report buffed cast times, so a Raiden Thrust button shows
 and casts Full Thrust when the combo is ready.
+
+Each record also says whether the server would refuse the action whatever
+the target: not in the loadout, not enough MP, crowd control, or the action's
+own check run without a target (Fell Cleave without 50 Beast Gauge, Kaeshi
+without the Iaijutsu before it). The HUD greys such buttons out, so the
+client never starts an animation or GCD the server will refuse.
 
 **Tooltips.** `NativeActionDetail.cs` fills the native tooltip with the
 catalog's name, description and numbers.
@@ -150,11 +156,15 @@ several rules:
 ## Ground-targeted actions
 
 Soten, Shukuchi and Cometeor are aimed with the ground cursor. The server does
-not implement the location-action packet, so the HUD's `UseActionLocation`
-hook sends `!feast ground <id> <x> <y> <z>` as a chat command instead. The
-server checks the point (`combat::ground_action`) and calls
-`M.ground_command`. Because the client did not start the recast itself, the
-server sends it.
+not decode the location-action packet, so the HUD's `UseActionLocation` hook
+lets the client use the action as usual (it starts the recast and, for
+Cometeor's 2-second cast, the cast bar and casting animation; Soten and
+Shukuchi are instant dashes; it also sends a packet the server ignores) and then sends
+the point as `!feast ground <id> <x> <y> <z> <sequence>`. The server checks the
+point (`combat::ground_action`) and calls `M.ground_command`. The sequence is
+that of the client's request, so the cast and result acknowledge it as for a
+hotbar action, and a refusal cancels the client's cast. Without a sequence the
+client started nothing, and the server sends the recast itself.
 
 ## Party list action slots and adrenaline
 

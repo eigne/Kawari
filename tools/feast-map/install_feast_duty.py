@@ -20,8 +20,10 @@ def apply(output, restore=False):
     expected_resources.update(f"exd/contentfindercondition_0_{lang}.exd"
                               for lang in ["en", "ja", "de", "fr"])
     entries = info["resources"]
-    archive.require(len(entries) == 6 and {x["resource"] for x in entries} == expected_resources,
-                    "Unexpected resource set")
+    # Fewer than six when a game update kept some already patched pages.
+    resources = [x["resource"] for x in entries]
+    archive.require(resources and len(set(resources)) == len(resources)
+                    and set(resources) <= expected_resources, "Unexpected resource set")
     archive.ensure_stopped()
     pending = []
     for entry in entries:

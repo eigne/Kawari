@@ -19,6 +19,28 @@ Check(!frames.Accept(commit), "Unknown record invalidates pending frame");
 frames.Clear();
 Check(frames.Current == null && !frames.Accept(commit), "Duty exit clears frame");
 Console.WriteLine("8 director framing cases passed.");
+byte[] finished = [0xF1, 11, 0, 0, 125, 0, 100, 0, 125, 0];
+byte[][] results =
+[
+    [0xF8, 106, 1, 1, 22, 0, 0, 0, 0, 0],
+    [0xF9, 1, 24, 125, 0, 2, 1, 3, 0x4F, 0],
+    [0xF9, 0x78, 0x56, 0x34, 0x12, 0x0D, 0x0C, 0x0B, 0x0A, 4],
+    [0xF9, 0xC3, 0x89, 0x74, 0x61, 0, 0, 0, 0, 0],
+];
+frames.Accept(finished);
+foreach (var record in results) Check(!frames.Accept(record), "Scoreboard waits for commit");
+Check(frames.Current == null && frames.Accept(commit), "Scoreboard commits atomically");
+Check(frames.Current!.Scoreboard is { ElapsedSeconds: 362 } score && score.Rows.Single() is
+    { Name: "Éta", Team: 1, Job: 24, Medals: 125, Knockouts: 2, Deaths: 1, Assists: 3,
+        HomeWorld: 0x4F, Damage: 0x12345678, Healing: 0x0A0B0C0D }, "Scoreboard fixture matches Rust");
+frames.Accept(finished); frames.Accept(results[0]); frames.Accept(results[1]);
+Check(!frames.Accept(commit), "Incomplete scoreboard discards the frame");
+frames.Accept(summary); frames.Accept(results[0]);
+Check(!frames.Accept(commit), "Scoreboards are only accepted after a match");
+frames.Accept(summary); frames.Accept(commit);
+Check(frames.Current!.Scoreboard == null, "Scoreboard clears on a new match");
+frames.Clear();
+Console.WriteLine("9 scoreboard framing cases passed.");
 byte[] cooldown = [0xF4, 1, 0, 0, 0, 0, 0x30, 6, 0x2B, 1]; // Purify, 29.9s
 frames.Accept(summary); frames.Accept(fang); frames.Accept(cooldown);
 Check(frames.Current == null, "Cooldowns wait for atomic commit");
@@ -48,6 +70,11 @@ frames.Accept(summary); frames.Accept(jobAction); frames.Accept(jobAction);
 Check(!frames.Accept(commit), "Duplicate hotbar action invalidates frame");
 frames.Accept(summary); frames.Accept(commit);
 Check(frames.Current!.Hotbar.Count == 0, "Hotbar state cannot leak into next job");
+byte[] refused = [0xF6, 1, 0x15, 0x45, 0x15, 0x45, 0, 0, 0x98, 0x3a]; // Swiftcast, not in the loadout
+frames.Accept(summary); frames.Accept(refused); frames.Accept(commit);
+Check(frames.Current!.Hotbar.Single() is { BaseId: 17685, Blocked: true }, "Server refusal flag decoded");
+refused[1] = 2; frames.Accept(summary); frames.Accept(refused);
+Check(!frames.Accept(commit), "Unknown hotbar flags rejected");
 foreach (uint job in new uint[] {19,25,34})
 {
     var bar = FeastJobActions.Hotbar(job);
@@ -88,6 +115,12 @@ Check(!FeastResources.CanUse(17791,emptyFrame,1) && !FeastResources.CanUse(18946
 Check(!FeastResources.CanUse(3362,resourceFrame with { Summary=resourceFrame.Summary with { Phase="prep" } },1), "Preparation blocks actions");
 Check(!FeastResources.CanUse(3362,null,1) && !FeastResources.CanUse(3362,resourceFrame,99), "Missing state or participant fails closed");
 Console.WriteLine("9 WHM/adrenaline protocol and eligibility cases passed.");
+var blackMage = resourceFrame with { Gauge = new(25, 120, 0, 1, 1, true, 7000) };
+var emptyMage = blackMage with { Gauge = new(25, 0, 0, 0, 0, false, 15000) };
+Check(FeastResources.CanUse(8865, blackMage, 1) && FeastResources.CanUse(17774, blackMage, 1), "Polyglot unlocks its spenders");
+Check(!FeastResources.CanUse(8865, emptyMage, 1) && !FeastResources.CanUse(17774, emptyMage, 1), "Empty Polyglot disables its spenders");
+Check(FeastResources.CanUse(8862, blackMage, 1) && !FeastResources.CanUse(8862, emptyMage, 1), "Enochian requires an element");
+Check(FeastResources.CanUse(8863, blackMage, 1) && !FeastResources.CanUse(8864, blackMage, 1), "Resolved spells require the right element");
 var headerFrame = new DirectorFrame(new("active",298,300,500,"claw",100,0),
     [new(10,1,50,34,true),new(20,2,200,19,true),new(21,2,100,24,true)],0);
 var header = MatchHeaderState.From(headerFrame,0);
@@ -206,7 +239,9 @@ var rects=new[]{(0u,0u,100f,500f,40f,40f),(1u,3u,300f,450f,40f,40f)};
 Check(FeastActionMenu.HitTest(rects,120,520)==(0u,0u)&&FeastActionMenu.HitTest(rects,339,489)==(1u,3u)&&FeastActionMenu.HitTest(rects,140,520)==null,"Native slot hit test");
 Check(FeastActionMenu.CanEditActions(250)&&!FeastActionMenu.CanEditActions(745)&&!FeastActionMenu.CanEditActions(132),"Actions are edited in the Wolves' Den only");
 Check(FeastActionMenu.UsesFeastHotbars(250)&&FeastActionMenu.UsesFeastHotbars(745)&&!FeastActionMenu.UsesFeastHotbars(132),"Feast hotbars in the Den and arena");
-Check(FeastActionMenu.CanCast(745)&&!FeastActionMenu.CanCast(250),"Feast actions are cast in the arena only");
+Check(FeastActionMenu.CanCast(745) && !FeastActionMenu.CanCast(250)
+    && FeastActionMenu.CanCast(250, practice: true) && !FeastActionMenu.CanCast(128, practice: true),
+    "Feast actions are cast in the arena or in Den practice");
 Console.WriteLine($"{menuChecks+12} PvP actions menu cases passed.");
 var client751=NativeClient.ForHash("4236E770E673150E85F8D10BEAB2FC4834C82F86AAB8A555A9175439FC906A6D");
 var client757=NativeClient.ForHash("46A52AB1DBE80B9A8D6C4D4531BF66693904200C5135FACACD053EF28A5DE14A");
@@ -215,7 +250,9 @@ Check(client751 is {PvPHeaderRefresh:0xD5C0A0,LegacyDirectorVtable:0x234E100,Act
 Check(client757 is {PvPHeaderRefresh:0xD62790,PvPHeaderOpen:0xD62D60,LegacyDirectorVtable:0x23780E0,ActionDetailUpdate:0xEE93D0,JobHudRequestedUpdate:0x15AB770},"7.57h1 addresses");
 Check(client757!.PvPHeaderOpen-client757.PvPHeaderRefresh==client751!.PvPHeaderOpen-client751.PvPHeaderRefresh,"PvP header functions keep their spacing");
 Check(NativeClient.ForHash("00")==null,"Unknown executables get no native hooks");
-Console.WriteLine("4 native client version cases passed.");
+var client758h1=NativeClient.ForHash("7CD1FED8AC63EEF70C9E1B0F112527D05CEAE39A5DAD747FE1112C98A44E9BE6");
+Check(client758h1 is {PvPHeaderRefresh:0xD63560,PvPHeaderOpen:0xD63B30,LegacyDirectorVtable:0x23711D0,ActionDetailUpdate:0xEE9DC0,JobHudRequestedUpdate:0x15AC570},"7.58h1 addresses");
+Console.WriteLine("5 native client version cases passed.");
 // Server recast for a charged action: total = recast * charges, elapsed = total - (last deadline - now).
 (bool active, float elapsed, float total) Recast(float recast, int charges, float[] deadlines, float now)
 {

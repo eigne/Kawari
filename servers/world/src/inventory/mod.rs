@@ -296,6 +296,8 @@ impl Inventory {
                     dst_item.clone_from(&src_item);
                 }
             }
+            ItemOperationKind::Exchange | ItemOperationKind::Move
+                if self.equip_from_inventory(action) => {}
             ItemOperationKind::Exchange | ItemOperationKind::Move => {
                 let src_item;
 
@@ -328,6 +330,57 @@ impl Inventory {
             }
             _ => todo!(),
         }
+    }
+
+    /// Equipping from an inventory page over an item already equipped. The
+    /// client puts the replaced item in the next free Armoury Chest slot for
+    /// that equipment slot, not in the inventory slot the new item came from,
+    /// and sends no separate operation for it. Returns false (and changes
+    /// nothing) if this is not such an operation or that Armoury page is full,
+    /// in which case the items are simply exchanged.
+    fn equip_from_inventory(&mut self, action: &ItemOperation) -> bool {
+        const PAGES: [ContainerType; 4] = [
+            ContainerType::Inventory0,
+            ContainerType::Inventory1,
+            ContainerType::Inventory2,
+            ContainerType::Inventory3,
+        ];
+        let (page, page_index, equip_index) = if action.dst_storage_id
+            == ContainerType::Equipped
+            && PAGES.contains(&action.src_storage_id)
+        {
+            (
+                action.src_storage_id,
+                action.src_container_index,
+                action.dst_container_index,
+            )
+        } else if action.src_storage_id == ContainerType::Equipped
+            && PAGES.contains(&action.dst_storage_id)
+        {
+            (
+                action.dst_storage_id,
+                action.dst_container_index,
+                action.src_container_index,
+            )
+        } else {
+            return false;
+        };
+        let (Some(new_item), Some(old_item)) = (
+            self.get_item(page, page_index),
+            self.get_item(ContainerType::Equipped, equip_index),
+        ) else {
+            return false;
+        };
+        if new_item.quantity == 0 || old_item.quantity == 0 {
+            return false;
+        }
+        let Some(armoury) = self.add_in_next_free_armory_slot(equip_index) else {
+            return false;
+        };
+        self.add_in_slot(old_item, &armoury.container, armoury.slot);
+        self.add_in_slot(new_item, &ContainerType::Equipped, equip_index);
+        self.add_in_slot(Item::default(), &page, page_index);
+        true
     }
 
     fn add_in_empty_slot(&mut self, item: Item) -> Option<ItemInfo> {
@@ -867,4 +920,56 @@ pub enum DesiredHousingInventoryPages {
     ExteriorStoreroom,
     Interior,
     InteriorStoreroom,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use physis::equipment::EquipSlot;
+
+    fn item(item_id: u32) -> Item {
+        Item {
+            item_id,
+            quantity: 1,
+            ..Default::default()
+        }
+    }
+
+    fn exchange(src: (ContainerType, u16), dst: (ContainerType, u16)) -> ItemOperation {
+        ItemOperation {
+            operation_type: ItemOperationKind::Exchange,
+            src_storage_id: src.0,
+            src_container_index: src.1,
+            dst_storage_id: dst.0,
+            dst_container_index: dst.1,
+            ..Default::default()
+        }
+    }
+
+    /// Equip an axe from the inventory over a scepter, then the scepter back
+    /// from the Armoury Chest, as the client does.
+    #[test]
+    fn replaced_weapon_goes_to_the_armoury_chest() {
+        const AXE: u32 = 1749;
+        const SCEPTER: u32 = 2055;
+        let main_hand = EquipSlot::MainHand as u16;
+        let mut inventory = Inventory::default();
+        inventory.equipped.main_hand = item(SCEPTER);
+        inventory.pages[0].slots[0] = item(AXE);
+
+        inventory.process_action(&exchange(
+            (ContainerType::Inventory0, 0),
+            (ContainerType::Equipped, main_hand),
+        ));
+        assert_eq!(inventory.equipped.main_hand.item_id, AXE);
+        assert_eq!(inventory.pages[0].slots[0].quantity, 0);
+        assert_eq!(inventory.armoury_main_hand.slots[0].item_id, SCEPTER);
+
+        inventory.process_action(&exchange(
+            (ContainerType::ArmoryWeapon, 0),
+            (ContainerType::Equipped, main_hand),
+        ));
+        assert_eq!(inventory.equipped.main_hand.item_id, SCEPTER);
+        assert_eq!(inventory.armoury_main_hand.slots[0].item_id, AXE);
+    }
 }

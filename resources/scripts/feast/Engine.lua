@@ -6,7 +6,8 @@
 -- the developer guide (docs/src/feast/combat-engine.md) explains it in depth.
 --
 -- How the server uses it. Load order: this file returns the engine table M,
--- then Jobs.lua and AdditionalJobs.lua each add jobs to it. Every call is:
+-- then jobs/init.lua adds the other jobs to it (one file per job, see
+-- jobs/Common.lua). Every call is:
 --   M.sync(snapshots, now)  -- the world: every actor's HP, MP, position, job, team
 --   M.<function>(...)       -- command, advance, supply, ground_command, ...
 --   M.drain()               -- the events produced, which the server applies
@@ -32,14 +33,16 @@
 --   interrupt                  stop the target's server-side actions
 --   move                       teleport the target to x, y, z
 --   speed                      Bolt's sprint on (amount > 100) or off
+--   strike                     a sparring dummy's attack landed (amount = damage)
+--   dummy_idle                 a sparring dummy stopped attacking; message = why
 --   status_visual              a native status icon; message = status ID or
 --                              "ID:param", amount = ms left (0 removes it)
 --   cleanse, remove_holmgang   remove native statuses the server applied
 --   notice                     a chat message for actor
 --
--- Hooks. Job files customise the engine by defining these optional
--- functions on M. A later file that redefines one keeps the old version in
--- a local and calls it (see AdditionalJobs.lua), so all jobs are kept:
+-- Hooks. The job files customise the engine through these optional
+-- functions on M. jobs/Common.lua defines each one once, applying what every
+-- job file registered (damage_dealt, define_job, ...):
 --   M.initialize(a, p)        a player enabled or changed job
 --   M.reset_job(p)            clear job resources (death, job change)
 --   M.resolve(a, key)         the action a button becomes now (combos, procs)
@@ -63,6 +66,11 @@ local SLIDECAST_WINDOW = 0.500
 -- action can arrive slightly early when its latency is lower than the last.
 -- New recasts chain from the previous deadline, so this never shortens them.
 local RECAST_TOLERANCE = 0.200
+-- A GCD action that arrives this early is held and used the moment the GCD
+-- ends, instead of being refused. The client releases its own action queue
+-- slightly before the server's GCD is over.
+local QUEUE_WINDOW = 0.500
+local GCD_ACTIVE = "Global cooldown is active."
 local actions = {}
 M.actions = actions
 -- Lua crowd control statuses that Purify-like actions remove.
@@ -77,8 +85,24 @@ local function emit(kind, actor, target, amount, message)
     table.insert(M.events, { kind=kind, actor=actor, target=target or actor,
         amount=amount or 0, message=message or "" })
 end
+local function aim_ground(event, point)
+    if not point then return end
+    event.ground_targeted=true
+    event.x,event.y,event.z=point.x,point.y,point.z
+end
 local function distance(a,b)
     return math.sqrt((a.x-b.x)^2+(a.y-b.y)^2+(a.z-b.z)^2)
+end
+local function visible(a,b)
+    if a==b or not M.trace_surface then return true end
+    local _,_,_,clear=M.trace_surface(a.x,a.y,a.z,b.x,b.y,b.z)
+    return clear
+end
+local function move(a,x,y,z,source)
+    if M.trace_surface then x,y,z=M.trace_surface(a.x,a.y,a.z,x,y,z) end
+    if x==a.x and y==a.y and z==a.z then return end
+    a.x,a.y,a.z=x,y,z
+    table.insert(M.events,{kind="move",actor=source or a.id,target=a.id,x=x,y=y,z=z})
 end
 local function state(id)
     local a=M.actors[id]
@@ -98,7 +122,7 @@ local function valid(a) return a and a.hp > 0 end
 local function allies(source,center,radius)
     local result={}
     for _,a in pairs(M.actors) do
-        if valid(a) and friendly(source,a) and distance(center,a)<=radius then
+        if valid(a) and friendly(source,a) and distance(center,a)<=radius and visible(center,a) then
             table.insert(result,a)
         end
     end
@@ -109,15 +133,10 @@ local function enemies(source,center,radius)
     local result={}
     for _,a in pairs(M.actors) do
         if valid(a) and not friendly(source,a) and (not a.player or M.players[a.id] or a.match_team)
-            and distance(center,a)<=radius then table.insert(result,a) end
+            and distance(center,a)<=radius and visible(center,a) then table.insert(result,a) end
     end
     table.sort(result,function(a,b) return a.id<b.id end)
     return result
-end
-local function buff(source,target,name,duration,potency)
-    if M.immune and M.immune(target,name) then return end
-    target.statuses[name]={source=source.id,expires=M.now+duration,
-        potency=potency,next_tick=M.now+3}
 end
 local function outgoing(id, healing)
     local scale=has(id,"temperance") and 1.2 or 1
@@ -132,7 +151,28 @@ local function temperance_aura(target)
     end
     return false
 end
-function M.modify_damage(source,target,amount,now)
+-- Every damage multiplier from buffs and debuffs, on the source and the
+-- target. Damage over time takes this when applied and keeps it until it
+-- expires. Shields, invulnerability and culling still apply on each hit.
+local function damage_factor(source,a,b)
+    local factor=outgoing(source,false)
+    if has(b.id,"dia") then factor=factor*1.1 end
+    if has(b.id,"protect") then factor=factor*0.8 end
+    if temperance_aura(b) then factor=factor*0.9 end
+    if M.incoming_factor then factor=factor*M.incoming_factor(a,b) end
+    return factor
+end
+local function buff(source,target,name,duration,potency)
+    if M.immune and M.immune(target,name) then return end
+    local s={source=source.id,expires=M.now+duration,potency=potency,next_tick=M.now+3}
+    if potency then
+        -- Damage and healing over time snapshot the modifiers present now.
+        s.damage_factor=damage_factor(source.id,source,target)
+        s.healing_factor=M.healing_received and M.healing_received(source,target,1) or 1
+    end
+    target.statuses[name]=s
+end
+function M.modify_damage(source,target,amount,now,snapshot)
     M.now=now
     local b=state(target)
     local a=state(source)
@@ -140,11 +180,8 @@ function M.modify_damage(source,target,amount,now)
     if a and b and a.match_team and b.match_team and friendly(a,b) then return 0 end
     if not b then return amount end
     if b.invulnerable then return 0 end
-    local factor=outgoing(source,false)
+    local factor=snapshot or damage_factor(source,a,b)
     factor=factor*(1+0.1*math.min(5,b.match_culling or 0))
-    if has(target,"dia") then factor=factor*1.1 end
-    if has(target,"protect") then factor=factor*0.8 end
-    if temperance_aura(b) then factor=factor*0.9 end
     if has(target,"attunement") then factor=factor*0.01 end
     amount=math.max(0,math.floor(amount*factor+0.000001))
     if M.incoming then amount=M.incoming(a,b,amount) end
@@ -153,18 +190,19 @@ function M.modify_damage(source,target,amount,now)
     if M.players[target] then M.players[target].combat_until=now+10 end
     return amount
 end
-local function damage(a,b,amount)
-    amount=M.modify_damage(a.id,b.id,amount,M.now)
+local function damage(a,b,amount,snapshot)
+    amount=M.modify_damage(a.id,b.id,amount,M.now,snapshot)
     b.hp=math.max(0,b.hp-amount)
     emit("hp",a.id,b.id,b.hp)
     emit("damage",a.id,b.id,amount)
     if M.after_damage then M.after_damage(a,b,amount) end
     return amount
 end
-local function heal(a,b,amount,percent)
+local function heal(a,b,amount,percent,received)
     if not valid(b) then return end -- healing does not resurrect
     if not percent then amount=amount*outgoing(a.id,true) end
-    if M.healing_received then amount=M.healing_received(a,b,amount) end
+    if received then amount=amount*received
+    elseif M.healing_received then amount=M.healing_received(a,b,amount) end
     local before=b.hp
     b.hp=math.min(b.max_hp,b.hp+math.floor(amount+0.000001))
     emit("hp",a.id,b.id,b.hp)
@@ -255,8 +293,7 @@ add("rescue",17688,"other_ally",0,30,0,30,function(a,b)
     b.statuses.holmgang=nil
     -- Holmgang's native status ID is supplied separately by the adapter if present.
     emit("remove_holmgang",a.id,b.id)
-    b.x,b.y,b.z=a.x,a.y,a.z
-    table.insert(M.events,{kind="move",actor=a.id,target=b.id,x=a.x,y=a.y,z=a.z})
+    move(b,a.x,a.y,a.z,a.id)
 end,{additional=true})
 add("largesse",18957,"self",0,45,0,0,function(a) buff(a,a,"largesse",10) end,{additional=true})
 add("attunement",17689,"self",0,30,0,0,function(a)
@@ -302,7 +339,7 @@ function M.sync(snapshots,now)
         if old and old.job~=snap.job and M.players[snap.id] then
             local p=M.players[snap.id]
             if p.pending then cancel_cast(snap.id) end
-            p.gcd=0; p.cooldowns={}; old.statuses={}
+            p.gcd=0; p.cooldowns={}; p.queued=nil; old.statuses={}
             if M.initialize and (snap.job==24 or (M.jobs and M.jobs[snap.job])) then M.initialize(snap,p) end
         end
         snap.statuses=old and old.statuses or {}
@@ -318,12 +355,15 @@ function M.sync(snapshots,now)
             if p then
                 if p.pending then cancel_cast(snap.id) end
                 if M.reset_job then M.reset_job(p) end
-                p.pending=nil; p.lilies=0; p.blood=0; p.lily_time=0; p.combat_until=0
+                p.pending=nil; p.queued=nil; p.lilies=0; p.blood=0; p.lily_time=0; p.combat_until=0
             end
         end
     end
     for id in pairs(M.actors) do
-        if not present[id] then M.actors[id]=nil; M.players[id]=nil end
+        if not present[id] then
+            if M.actors[id].practice and M.players[id] and M.players[id].pending then cancel_cast(id) end
+            M.actors[id]=nil; M.players[id]=nil
+        end
     end
 end
 local function definition(id,name)
@@ -341,6 +381,23 @@ local function available(p,d)
     p.cooldowns[d.cooldown or d.name]=active
     return blocking<d.charges
 end
+-- Why the player cannot use this action whatever they target: job, role,
+-- loadout, resources, crowd control. M.hotbar reports these to the HUD, which
+-- greys the button out; otherwise the client starts the animation and the
+-- server's refusal cuts it off. Both use this one function so they agree.
+local function standing_error(id,name,d)
+    local p=M.players[id]; local a=state(id)
+    if not p or not d or not a then return "Unknown Feast action." end
+    if d.job and d.job~=a.job and not (d.jobs and d.jobs[a.job]) then return "This action belongs to another job." end
+    if M.allowed and not M.allowed(a,d) then return "This additional action belongs to another role." end
+    if not d.usable_while_cc and M.blocked(id,false,d.weapon) then return "Crowd control prevents this action." end
+    if d.additional and not p.loadout[name] then return "Select this additional action in the PvP Actions window or with !feast loadout <first> <second>." end
+    if a.mp<d.mp then return "Not enough MP." end
+    if d.lily and p.lilies<1 then return "No lilies available." end
+    if d.blood and p.blood<3 then return "The Blood Lily is not in full bloom." end
+    if d.adrenaline and p.adrenaline<100 then return "Adrenaline is not full." end
+end
+M.standing_error=function(id,name) return standing_error(id,name,definition(id,name)) end
 -- Why an action cannot be used now, or nil if it can. With finishing set
 -- (a cast completing) the timing checks are skipped: they passed at the start.
 local function error_for(id,name,target,finishing,cast_origin,prepared)
@@ -365,15 +422,12 @@ local function error_for(id,name,target,finishing,cast_origin,prepared)
     if (d.target=="ally" or d.target=="other_ally") and not friendly(a,b) then return "Select a teammate or yourself." end
     if d.target=="other_ally" and a.id==b.id then return "Rescue requires another teammate." end
     if distance(cast_origin or a,b)>d.range and d.target~="self" then return "Target is out of range." end
-    if d.additional and not p.loadout[name] then return "Select this additional action with !whm loadout <first> <second>." end
-    if a.mp<d.mp then return "Not enough MP." end
-    if d.lily and p.lilies<1 then return "No lilies available." end
-    if d.blood and p.blood<3 then return "The Blood Lily is not in full bloom." end
-    if d.adrenaline and p.adrenaline<100 then return "Adrenaline is not full." end
+    if not visible(a,b) then return "Target is out of line of sight." end
+    local standing=standing_error(id,name,d); if standing then return standing end
     if d.check then local err=d.check(a,b,p); if err then return err end end
     if not finishing then
         if p.pending then return "Already casting." end
-        if d.gcd and p.gcd>M.now+RECAST_TOLERANCE then return "Global cooldown is active." end
+        if d.gcd and p.gcd>M.now+RECAST_TOLERANCE then return GCD_ACTIVE end
         if (not d.gcd or d.cooldown_recast) and not available(p,d) then return "Action is on cooldown." end
     end
 end
@@ -396,13 +450,14 @@ local function complete(id,name,target,cast_origin,prepared)
     emit("animation",id,target,math.abs(b.hp-before),name)
     M.events[#M.events].healing=b.hp>before
     local animation=M.events[#M.events]; animation.hits={}
+    animation.cast=cast_origin~=nil
     for i=first_effect,#M.events-1 do
         local e=M.events[i]
-        if (e.kind=="damage" or e.kind=="heal") and e.amount>0 then
+        if (e.kind=="damage" or e.kind=="heal") and e.amount>0 and not e.counter then
             table.insert(animation.hits,{target=e.target,amount=e.amount,healing=e.kind=="heal"})
         end
     end
-    if d.point then M.events[#M.events].x=d.point.x; M.events[#M.events].y=d.point.y; M.events[#M.events].z=d.point.z end
+    aim_ground(animation,d.point)
     emit("notice",id,id,0,"Feast "..name.." executed.")
 end
 -- Movement is recorded at packet processing time, independently of the next
@@ -414,28 +469,99 @@ function M.movement(id,now,x,y,z)
         cast.moved_early=true
     end
 end
+-- Wolves' Den sparring dummies (snapshot field `attacker`) hit the nearest
+-- player in melee range with a weak weaponskill. It follows the same rules as
+-- a player's: sleep, stun and Attunement stop it, Aetheric Burst lengthens its
+-- recast (M.effective), and Addle, Phantom Dart and shields change its damage.
+-- They stop at 30% HP so practice never kills anyone.
+-- Range is from the dummy's center; the striking dummy model is wide.
+local DUMMY_STRIKE={name="dummy_strike",weapon=true,gcd=true,cast=0,recast=2.4,potency=600,range=6}
+local DUMMY_IDLE_RECHECK=0.25
+local dummy_next={}
+-- Why each dummy last stopped attacking, so the server logs only changes.
+local dummy_idle={}
+-- The player to hit, or nil and the reason there is none.
+local function dummy_target(a)
+    local best,best_distance,nearest
+    for id,b in pairs(M.actors) do
+        if M.players[id] and valid(b) and b.match_active~=false and not friendly(a,b) then
+            local d=distance(a,b)
+            if not nearest or d<nearest then nearest=d end
+            if d<=DUMMY_STRIKE.range and b.hp>b.max_hp*0.3 and (not best or d<best_distance) then
+                best,best_distance=b,d
+            end
+        end
+    end
+    if best then return best end
+    if not nearest then return nil,"no player with Feast rules on" end
+    if nearest>DUMMY_STRIKE.range then
+        return nil,string.format("nearest player %.1fy away (reach %gy)",nearest,DUMMY_STRIKE.range)
+    end
+    return nil,"players in reach are below 30% HP"
+end
+local function dummy_strikes(now)
+    for id,a in pairs(M.actors) do
+        if a.attacker and valid(a) and now>=(dummy_next[id] or 0) then
+            local b,reason
+            if M.blocked(id,false,true) then reason="asleep, stunned or attuned"
+            else b,reason=dummy_target(a) end
+            if b then
+                local d=M.effective and M.effective(a,DUMMY_STRIKE) or DUMMY_STRIKE
+                emit("strike",id,b.id,damage(a,b,DUMMY_STRIKE.potency))
+                -- While attacking without pause, chain from the deadline, not from
+                -- this (slightly late) check, so the interval stays exactly 2.4s.
+                local from=(dummy_idle[id]==nil and dummy_next[id]) or now
+                dummy_next[id]=from+d.recast
+                dummy_idle[id]=nil
+            else
+                if dummy_idle[id]~=reason then emit("dummy_idle",id,id,0,reason); dummy_idle[id]=reason end
+                dummy_next[id]=now+DUMMY_IDLE_RECHECK
+            end
+        end
+    end
+    for id in pairs(dummy_next) do if not M.actors[id] then dummy_next[id]=nil; dummy_idle[id]=nil end end
+end
+local use -- M.command without moving time forward; defined below.
+-- Whether a cast is due to finish or be interrupted, or a held action is due. The server checks this
+-- more often than its world tick, so casts land on time.
+function M.cast_due(now)
+    for _,p in pairs(M.players) do
+        if p.pending and (now>=p.pending.ends or p.pending.moved_early) then return true end
+        if p.queued and now>=p.queued.at then return true end
+    end
+    for id,a in pairs(M.actors) do
+        if a.attacker and now>=(dummy_next[id] or 0) then return true end
+    end
+    return false
+end
 -- Moves time forward: status ticks and expiry, adrenaline, job resources,
 -- and casts completing (or being interrupted by movement or crowd control).
 function M.advance(now)
     M.now=now
     for id,a in pairs(M.actors) do
-        for name,s in pairs(a.statuses) do
-            if name=="wolfs_heart" and valid(a) then
+        -- A tick can add statuses (a DoT breaking a shield that grants a
+        -- regen), which Lua forbids mid-iteration, so walk a copy of the names.
+        local names={}
+        for name in pairs(a.statuses) do table.insert(names,name) end
+        for _,name in ipairs(names) do
+            local s=a.statuses[name]
+            if s and name=="wolfs_heart" and valid(a) then
                 while s.next_tick<=now and s.next_tick<=s.expires do
                     a.mp=math.min(10000,a.mp+200)
                     emit("mp",id,id,a.mp)
                     s.next_tick=s.next_tick+1
                 end
             end
-            if s.potency and valid(a) then
-                while s.next_tick<=now and s.next_tick<=s.expires do
-                    -- Regen snapshots healing modifiers when applied.
+            if s and s.potency and valid(a) then
+                while s.next_tick<=now and s.next_tick<=s.expires and a.statuses[name]==s and valid(a) do
+                    -- Modifiers were snapshotted when the status was applied (buff).
                     local source=state(s.source) or a
-                    if s.dot then damage(source,a,s.potency) else heal(source,a,s.potency,true) end
+                    if s.dot then damage(source,a,s.potency,s.damage_factor)
+                    else heal(source,a,s.potency,true,s.healing_factor) end
                     s.next_tick=s.next_tick+3
                 end
             end
-            if s.expires<=now then
+            if s and s.expires<=now and a.statuses[name]==s then
                 if name=="bolt" then emit("speed",id,id,100) end
                 a.statuses[name]=nil
             end
@@ -465,9 +591,23 @@ function M.advance(now)
                     p.pending=nil; complete(id,cast.name,cast.target,cast.origin,cast.definition)
                 end
             end
+            if p.queued and not p.pending and now>=p.queued.at then
+                local q=p.queued; p.queued=nil
+                local first=#M.events+1
+                local reply=use(id,q.text,q.target,now)
+                local started=false
+                for i=first,#M.events do
+                    local e=M.events[i]
+                    if e.actor==id and (e.kind=="cast" or e.kind=="animation") then started=true end
+                end
+                -- Refused after all (target died, out of range...): end the client's cast.
+                if not started then emit("cancel",id,id) end
+                if reply~="" then emit("notice",id,id,0,reply) end
+            end
         end
         p.last_tick=now
     end
+    dummy_strikes(now)
 end
 -- Native recast details use elapsed/total in units of ten milliseconds.
 function M.recast(id,name,now)
@@ -612,8 +752,7 @@ end
 -- A player uses something: an action key, or on/off/list/status/
 -- team/loadout/adrenaline. Returns a chat reply ("" for none). Accepted
 -- actions start their GCD/cooldown here, at input, as the client does.
-function M.command(id,text,target,now)
-    M.advance(now)
+use=function(id,text,target,now)
     local args={}; for word in text:lower():gmatch("%S+") do table.insert(args,word) end
     local name=args[1] or "status"
     local a=state(id)
@@ -646,7 +785,7 @@ function M.command(id,text,target,now)
         return string.format("Feast WHM: team=%s lilies=%d blood=%d/3 adrenaline=%d/100 MP=%d; %s",p.team,p.lilies,p.blood,math.floor(p.adrenaline),a.mp,table.concat(statuses,", "))
     end
     if name=="team" or name=="loadout" then
-        if a.combat or p.combat_until>now or p.pending then return "Cannot change team/loadout in combat." end
+        if p.pending or not a.practice and (a.combat or p.combat_until>now) then return "Cannot change team/loadout in combat." end
         if name=="team" then
             if a.match_team then return "The arena assigns and locks match teams automatically." end
             if args[2]~="fang" and args[2]~="claw" then return "Use !whm team fang|claw." end
@@ -669,6 +808,12 @@ function M.command(id,text,target,now)
     if d.target=="self" or args[2]=="self" then target=id
     elseif target==0 and d.target=="ally" then target=id end
     local err=error_for(id,name,target,false,nil,d)
+    if err==GCD_ACTIVE and not d.point and p.gcd-now<=QUEUE_WINDOW then
+        -- A newer early press replaces the held one, as the client's queue does.
+        p.queued={text=text,target=target,at=p.gcd}
+        emit("queued",id,target,0,name)
+        return ""
+    end
     if err then return err end
     p.last_input=args[1]; p.last_definition=d
     if d.gcd then p.gcd=math.max(now,p.gcd)+d.recast end
@@ -678,12 +823,17 @@ function M.command(id,text,target,now)
     end
     if d.cast>0 then
         p.pending={definition=d,name=name,target=target,ends=now+d.cast,origin={x=a.x,y=a.y,z=a.z}}
-        emit("cast",id,target,math.floor(d.cast*1000),name)
-        if d.point then M.events[#M.events].x=d.point.x; M.events[#M.events].y=d.point.y; M.events[#M.events].z=d.point.z end
+        -- The epsilon keeps a 1.938s cast from becoming 1937 ms after float rounding.
+        emit("cast",id,target,math.floor(d.cast*1000+0.000001),name)
+        aim_ground(M.events[#M.events],d.point)
         return string.format("Casting Feast %s (%.1fs).",name,d.cast)
     end
     complete(id,name,target,nil,d)
     return ""
+end
+function M.command(id,text,target,now)
+    M.advance(now)
+    return use(id,text,target,now)
 end
 
 function M.supply(id,wolfs_heart,now)
@@ -701,7 +851,7 @@ function M.adrenaline(id)
     local p=M.players[id]
     return p and math.floor(p.adrenaline) or 0
 end
-M.internal={add=add,state=state,has=has,buff=buff,damage=damage,heal=heal,emit=emit,
+M.internal={add=add,state=state,has=has,buff=buff,damage=damage,heal=heal,emit=emit,move=move,
     allies=allies,enemies=enemies,friendly=friendly,valid=valid,distance=distance,outgoing=outgoing,
     healing_potency=function(a,b,n)
         n=n*outgoing(a.id,true)

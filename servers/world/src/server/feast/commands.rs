@@ -13,9 +13,9 @@ use super::{arena, combat, lobby, practice, rules::Phase, supplies};
 use crate::server::{instance::Instance, network::NetworkState};
 
 /// The subcommands handled by the world server rather than Feast.lua.
-const MATCH_COMMANDS: [&str; 13] = [
+const MATCH_COMMANDS: [&str; 14] = [
     "status", "hud", "restart", "dummies", "attack", "ground", "actions", "loadout", "job",
-    "supply", "teams", "swap", "start",
+    "supply", "teams", "swap", "start", "denhud",
 ];
 
 /// Whether a chat message is a `!feast` command for the running match.
@@ -36,7 +36,14 @@ pub fn command(
     id: ObjectId,
     text: &str,
 ) {
-    if !super::in_arena(instance) {
+    let words: Vec<_> = text.split_whitespace().collect();
+    if words == ["denhud"] {
+        super::den::send_frame(instance, network, id);
+        return;
+    }
+    let practice = matches!(words.as_slice(), ["ground" | "loadout", ..])
+        && super::den::can_practice(instance, id);
+    if !super::in_arena(instance) && !practice {
         super::notice(
             network,
             id,
@@ -44,13 +51,22 @@ pub fn command(
         );
         return;
     }
-    arena::tick(instance, network);
-    let words: Vec<_> = text.split_whitespace().collect();
+    if !practice {
+        arena::tick(instance, network);
+    }
     match words.as_slice() {
         // Sent by the HUD for ground-targeted actions; see combat::ground_action.
-        ["ground", action, x, y, z] => {
-            if let (Ok(action), Ok(x), Ok(y), Ok(z)) = (action.parse(), x.parse(), y.parse(), z.parse()) {
-                combat::ground_action(instance, network, id, action, [x, y, z]);
+        // The optional sequence is the client's own request for the action.
+        ["ground", action, x, y, z, sequence @ ..] if sequence.len() <= 1 => {
+            let sequence = match sequence.first().map(|s| s.parse::<u16>()) {
+                None => Ok(None),
+                Some(Ok(s)) => Ok(Some(s)),
+                Some(Err(e)) => Err(e),
+            };
+            if let (Ok(action), Ok(x), Ok(y), Ok(z), Ok(sequence)) =
+                (action.parse(), x.parse(), y.parse(), z.parse(), sequence)
+            {
+                combat::ground_action(instance, network, id, action, [x, y, z], sequence);
             }
         }
         ["supply", rest @ ..] => {
@@ -61,7 +77,7 @@ pub fn command(
             };
             spawn_supply_wave(instance, network, id, kind);
         }
-        ["loadout", ..] if !preparing(instance) => super::notice(
+        ["loadout", ..] if !practice && !preparing(instance) => super::notice(
             network,
             id,
             "Additional actions are set in the Wolves' Den (!feast den) and cannot change during a match.".into(),

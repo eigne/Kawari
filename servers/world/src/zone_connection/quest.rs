@@ -101,6 +101,12 @@ impl ZoneConnection {
     }
 
     pub async fn finish_quest(&mut self, id: u32) {
+        // An unknown ID (e.g. a GM command given the full ID) used to panic
+        // and drop the connection.
+        let Some(rewards) = self.game_data.lock().get_quest_rewards(id) else {
+            tracing::warn!(id, "Refusing to finish an unknown quest");
+            return;
+        };
         let adjusted_id = adjust_quest_id(id);
 
         // Remove it from our internal data model
@@ -115,13 +121,7 @@ impl ZoneConnection {
             self.player_data.quest.active.0.remove(index);
         }
 
-        // Grant rewards
-        let rewards;
-        {
-            let mut game_data = self.game_data.lock();
-            rewards = game_data.get_quest_rewards(id);
-        }
-
+        // Grant rewards (looked up above)
         // Add gil
         // TODO: send log message
         self.player_data.inventory.currency.get_slot_mut(0).quantity = self

@@ -1055,11 +1055,12 @@ impl GameData {
         Some(row.Shop[selected_index])
     }
 
-    /// Returns the rewards for this Quest, EXP and Gil respectively.
-    pub fn get_quest_rewards(&mut self, quest_id: u32) -> (u16, u32) {
-        let row = self.quest_sheet.row(quest_id).unwrap();
+    /// Returns the rewards for this Quest, EXP and Gil respectively, or `None`
+    /// if there is no such quest.
+    pub fn get_quest_rewards(&mut self, quest_id: u32) -> Option<(u16, u32)> {
+        let row = self.quest_sheet.row(quest_id)?;
 
-        (row.ExpFactor, row.GilReward)
+        Some((row.ExpFactor, row.GilReward))
     }
 
     /// Returns the max EXP or the exp "needed to grow" for a given level.

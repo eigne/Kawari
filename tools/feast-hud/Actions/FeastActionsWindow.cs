@@ -171,7 +171,12 @@ internal sealed unsafe class FeastActionsWindow : Window
                 if (FeastActionMenu.ValidLoadout(menu.Job, next))
                 {
                     pending = null; hotbars.Config.Loadouts[menu.Job] = next; hotbars.Save();
-                    status = "Additional actions will be set when you enter the Feast.";
+                    if (hotbars.PracticeActive)
+                    {
+                        Chat.Send(FeastActionMenu.LoadoutCommand(next));
+                        status = "Practice loadout sent to the server.";
+                    }
+                    else status = "Additional actions will be set when you enter the Feast.";
                 }
                 else { pending = (menu.Job, next); status = "Choose two additional actions."; }
                 loadout = next;

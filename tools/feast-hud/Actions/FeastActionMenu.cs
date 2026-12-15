@@ -6,7 +6,7 @@ public sealed record ActionMenu(uint Job, IReadOnlyList<MenuAction> JobActions, 
 public sealed record LayoutSlot(uint Bar, uint Slot, uint Id);
 
 // Groups the Feast-era PvP Actions window from the same catalog the hotbars use.
-// Role lists mirror resources/scripts/feast/Jobs.lua and AdditionalJobs.lua: the
+// Role lists mirror ROLE_ACTIONS in resources/scripts/feast/jobs/Roles.lua: the
 // first entry is always available, the other five are chosen two at a time.
 public static class FeastActionMenu
 {
@@ -21,7 +21,8 @@ public static class FeastActionMenu
     // carry the Feast layout; the arena uses that layout but cannot change it.
     public static bool CanEditActions(uint territory) => territory == WolvesDen;
     public static bool UsesFeastHotbars(uint territory) => territory is Arena or WolvesDen;
-    public static bool CanCast(uint territory) => territory == Arena;
+    public static bool CanCast(uint territory, bool practice = false) =>
+        territory == Arena || territory == WolvesDen && practice;
     public static uint[] MenuIds(uint job) => FeastJobActions.Hotbar(job);
     public static string[] RoleActions(uint job) => job switch
     {

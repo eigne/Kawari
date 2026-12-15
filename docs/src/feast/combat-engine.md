@@ -18,9 +18,14 @@ server, and can be tested directly (`resources/tests/feast_*.lua`).
 
 1. `Engine.lua`, which returns the engine table (called `M` in the scripts)
    with White Mage already defined;
-2. `Jobs.lua`, a function that adds five jobs and the shared hooks to `M`;
-3. `AdditionalJobs.lua`, a function that adds the other 13 jobs, given
-   `AdditionalActionData.lua` (their generated metadata).
+2. `jobs/init.lua`, a function that adds every other job to `M`, given
+   `jobs/ActionData.lua` (generated metadata) and a function to read scripts.
+   It runs `jobs/Common.lua` (shared helpers and the hooks), then
+   `WhiteMage.lua`, `Roles.lua` and one file per job, then checks every
+   action in `ActionData.lua` got an implementation.
+
+Each job file runs with everything `Common.lua` exports in scope, so it calls
+`damage`, `action`, `define_job` and so on without importing them.
 
 An arena instance creates its engine when the first player arrives and drops
 it when the match ends, so the next match reloads the scripts from disk.
@@ -61,13 +66,21 @@ changes, and clears statuses and resources when they die.
 
 ## Actions
 
-An action is defined with `add` (in `Engine.lua` and `Jobs.lua`) or with
-`action` (in `AdditionalJobs.lua`, which reads the metadata from
-`AdditionalActionData.lua`):
+An action is defined with `add` (in `Engine.lua`), or in a job file with one
+of the helpers from `jobs/Common.lua`, which call `add`:
 
 ```lua
 --  key      historical ID  target  cast recast  MP  range  effect
 add("glare", 17789,         "enemy", 1.5, 2.4,    0,  25,    function(a,b) damage(a,b,1200) end, {gcd=true})
+
+-- Paladin, Warrior, Dragoon, Black Mage, Samurai: the same fields by name.
+-- Cast and MP default to 0; spell{} and weaponskill{} set gcd and default
+-- the recast to the GCD; action{} is for abilities.
+spell{job=JOB.BLM, name="fire", id=8858, target="enemy", range=SPELL_RANGE, mp=1000,
+    run=function(a,b) damage(a,b,1200) end}
+
+-- The other jobs: the metadata comes from jobs/ActionData.lua.
+action("six_sided_star", {run=function(a,b) damage(a,b,2400) end})
 ```
 
 - `target` is `"self"`, `"enemy"`, `"ally"` (a teammate or yourself),
@@ -105,8 +118,8 @@ the effect, and emits an `animation` event listing every target it hit.
 2. multiplied by the caster's `M.outgoing` (their buffs and debuffs), by
    Marked for Culling (+10% per stack), and by the target's own mitigation
    (Dia +10%, Protect −20%, Temperance aura −10%, Attunement −99%);
-3. then `M.incoming(a, b, amount)` for job mitigation, shields
-   (`M.absorb_extra` and friends) and Holmgang;
+3. then `M.incoming(a, b, amount)` for invulnerability (Hallowed Ground),
+   shields and Holmgang's 1 HP floor;
 4. damage wakes a sleeping target, and puts both sides in combat for 10 s.
 
 It then emits `hp` (the new HP) and `damage` (the amount), and calls
@@ -144,32 +157,38 @@ as a `speed` event.
 
 ## Hooks
 
-Job files change the engine's behaviour by defining optional functions on
-`M`. The list is in the header of `Engine.lua`; the important ones:
+The engine calls optional functions on `M` for everything job-specific. The
+list is in the header of `Engine.lua`; the important ones:
 
 | Hook | Used for |
 |---|---|
 | `M.resolve(a, key)` | What a button currently is: combos, procs, stance swaps. |
 | `M.effective(a, d)` | Buffs that change an action's cast, recast or cost. |
-| `M.outgoing`, `M.incoming`, `M.healing_received`, `M.absorb_extra`, `M.after_damage` | Damage and healing modifiers, shields, counters. |
+| `M.outgoing`, `M.incoming_factor`, `M.incoming`, `M.healing_received`, `M.after_damage` | Damage and healing modifiers, shields, counters. |
 | `M.initialize`, `M.reset_job`, `M.advance_job` | Job resources: set up, cleared, and ticked. |
 | `M.party_list`, `M.allowed` | Each role's six role actions; which a job may use. |
 | `M.job_gauge`, `M.hotbar` | What the HUD shows (see [Director protocol](director-protocol.md)). |
 
-`Jobs.lua` defines these hooks first. `AdditionalJobs.lua` *wraps* them so
-both files' jobs keep working:
+`jobs/Common.lua` defines each hook once. Job files never define them;
+they register what their job and statuses do, and the hooks apply all of it,
+whichever job the actor is:
 
 ```lua
-local outgoing=M.outgoing          -- keep the previous version
-function M.outgoing(id,healing)
- local f=outgoing(id,healing)      -- call it first
- if has(id,'combust') then f=f*.9 end
- ...
- return f
-end
+-- In BlackMage.lua
+define_job{id=JOB.BLM, role="caster", resolve=..., gauge=..., status=...}
+damage_dealt("astral_fire", 1.2)              -- M.outgoing
+modify_action(function(a,d,r)                 -- M.effective
+    if d.spell and has(a.id,"umbral_ice") then r.cast=r.cast*0.8 end
+end)
+after_damage(function(a,b,n) ... end)         -- M.after_damage
 ```
 
-Follow the same pattern when adding a hook: never replace an existing one.
+The registration functions are listed with comments in `Common.lua`
+("What statuses do", "Casting, recasts and using actions", "Timers"). Effects
+of the same kind run in file load order (`jobs/init.lua`), except
+counter-attacks, which run after every other `after_damage` effect. Shields
+absorb damage in the order of the `SHIELDS` list in `Common.lua`; a new
+shield needs adding there.
 
 ## Events
 

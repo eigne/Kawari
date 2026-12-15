@@ -1,12 +1,14 @@
 use std::{io::Cursor, ptr::null_mut};
 
 use binrw::{BinRead, BinWrite, binrw};
-use glam::Vec3A;
+use glam::{Vec3A, Vec3Swizzles};
 use recastnavigation_sys::{
-    DT_SUCCESS, dtAllocNavMesh, dtAllocNavMeshQuery, dtNavMesh, dtNavMesh_addTile, dtNavMesh_init,
-    dtNavMeshParams, dtNavMeshQuery, dtNavMeshQuery_findNearestPoly, dtNavMeshQuery_findPath,
+    DT_BUFFER_TOO_SMALL, DT_SUCCESS, dtAllocNavMesh, dtAllocNavMeshQuery, dtNavMesh,
+    dtNavMesh_addTile, dtNavMesh_init, dtNavMeshParams, dtNavMeshQuery,
+    dtNavMeshQuery_closestPointOnPoly, dtNavMeshQuery_findNearestPoly, dtNavMeshQuery_findPath,
     dtNavMeshQuery_findRandomPointAroundCircle, dtNavMeshQuery_findStraightPath,
-    dtNavMeshQuery_init, dtPolyRef, dtQueryFilter, dtQueryFilter_dtQueryFilter,
+    dtNavMeshQuery_init, dtNavMeshQuery_raycast, dtPolyRef, dtQueryFilter,
+    dtQueryFilter_dtQueryFilter,
 };
 
 #[binrw]
@@ -191,29 +193,102 @@ impl Navmesh {
         }
     }
 
-    fn get_polygon_at_location(
+    /// Traces a straight segment across the walkable surface. Returns the last
+    /// reachable position and whether the segment reached its horizontal goal.
+    /// This is a surface query, so it does not detect overhangs or moving objects.
+    pub(crate) fn trace_surface(&self, start: Vec3A, end: Vec3A) -> Option<(Vec3A, bool)> {
+        if !self.is_available() || !start.is_finite() || !end.is_finite() {
+            return None;
+        }
+        let mut filter = dtQueryFilter {
+            m_areaCost: [1.0; 64],
+            m_includeFlags: 0xffff,
+            m_excludeFlags: 0,
+        };
+        let mut path = [0; 128];
+        let mut path_count = 0;
+        let mut fraction = 0.0;
+        let mut normal = [0.0; 3];
+        unsafe {
+            dtQueryFilter_dtQueryFilter(&mut filter);
+            let (poly, surface_start) =
+                Self::find_polygon_at_location(self.navmesh_query, start, &filter)?;
+            let offset = surface_start - start;
+            // Avoid snapping an actor to a polygon through a wall or on a different floor.
+            if offset.xz().length() > 1.0 || offset.y.abs() > 2.5 {
+                return None;
+            }
+            let status = dtNavMeshQuery_raycast(
+                self.navmesh_query,
+                poly,
+                &surface_start.x,
+                &end.x,
+                &filter,
+                &mut fraction,
+                normal.as_mut_ptr(),
+                path.as_mut_ptr(),
+                &mut path_count,
+                path.len() as i32,
+            );
+            if status & DT_SUCCESS == 0 || status & DT_BUFFER_TOO_SMALL != 0 || path_count == 0 {
+                return None;
+            }
+            let reached = fraction > 1.0;
+            let mut point = if reached {
+                end
+            } else {
+                let length = (end - surface_start).xz().length();
+                if length <= 0.05 || fraction * length <= 0.05 {
+                    return Some((start, false));
+                }
+                // Leave a small gap at the boundary to avoid sticking in the wall.
+                surface_start.lerp(end, fraction - 0.05 / length)
+            };
+            let mut closest = [0.0; 3];
+            let status = dtNavMeshQuery_closestPointOnPoly(
+                self.navmesh_query,
+                path[path_count as usize - 1],
+                &point.x,
+                closest.as_mut_ptr(),
+                null_mut(),
+            );
+            if status & DT_SUCCESS == 0 {
+                return None;
+            }
+            point.y = closest[1];
+            Some((point, reached))
+        }
+    }
+
+    fn find_polygon_at_location(
         query: *const dtNavMeshQuery,
         position: Vec3A,
         filter: &dtQueryFilter,
-    ) -> (dtPolyRef, Vec3A) {
+    ) -> Option<(dtPolyRef, Vec3A)> {
         let extents = [2.0, 4.0, 2.0];
 
         unsafe {
             let mut nearest_ref = 0;
             let mut nearest_pt = [0.0; 3];
-            assert!(
-                dtNavMeshQuery_findNearestPoly(
-                    query,
-                    &position.x,
-                    extents.as_ptr(),
-                    filter,
-                    &mut nearest_ref,
-                    nearest_pt.as_mut_ptr()
-                ) == DT_SUCCESS
+            let status = dtNavMeshQuery_findNearestPoly(
+                query,
+                &position.x,
+                extents.as_ptr(),
+                filter,
+                &mut nearest_ref,
+                nearest_pt.as_mut_ptr(),
             );
-
-            (nearest_ref, Vec3A::from_array(nearest_pt))
+            (status & DT_SUCCESS != 0 && nearest_ref != 0)
+                .then_some((nearest_ref, Vec3A::from_array(nearest_pt)))
         }
+    }
+
+    fn get_polygon_at_location(
+        query: *const dtNavMeshQuery,
+        position: Vec3A,
+        filter: &dtQueryFilter,
+    ) -> (dtPolyRef, Vec3A) {
+        Self::find_polygon_at_location(query, position, filter).unwrap_or_default()
     }
 
     pub fn find_wander_position(&mut self, position: Vec3A) -> Vec3A {

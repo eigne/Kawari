@@ -121,6 +121,13 @@ they are testable.
   server says the wait is over. Only the dialog owned by the revive agent is
   touched. The server enforces the wait regardless.
 
+## Match results
+
+The ImGui scoreboard uses the Fangs and Claws badges from the client's
+`ui/uld/colosseumresult_hr1.tex` atlas and the native job icons. Dalamud
+loads them from the installed game. Names and job abbreviations remain
+visible while the textures load.
+
 ## Building, loading and debugging
 
 ```powershell

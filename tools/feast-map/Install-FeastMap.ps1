@@ -1,11 +1,11 @@
-param(
+﻿param(
     [switch]$Restore,
     [string]$Python
 )
 
 $ErrorActionPreference = 'Stop'
 $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$patchDirectory = Join-Path $repositoryRoot 'backups\feast-map-7.57h1'
+$patchDirectory = Join-Path $repositoryRoot 'backups\feast-map-7.58h1'
 $toolPath = Join-Path $PSScriptRoot 'feast_map.py'
 
 if (-not $Python) {

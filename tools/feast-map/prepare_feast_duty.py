@@ -86,6 +86,10 @@ def prepare(game, output):
         header = archive.unpack_standard(archive.read_slot(game, f"exd/{sheet}.exh")[0])
         original, location = archive.read_slot(game, f"exd/{name}")
         page = archive.unpack_standard(original)
+        # A row that already holds every edit is skipped, so a partly patched
+        # installation (a game update replaced some pages) can be completed.
+        if all(read_value(header, page, row_id, column) == value for column, _, value in edits):
+            continue
         expected = ({0: "l1p2", 9: 1, 10: 0} if sheet == "territorytype" else
                     {0: 0, 8: 0} if sheet == "instancecontent" else
                     {0: "", 1: 0, 3: 0})
@@ -99,6 +103,9 @@ def prepare(game, output):
             "original_sha256": archive.sha(original), "candidate_sha256": archive.sha(packed),
             "schema_sha256": archive.sha(header), "edits": edits,
         }))
+    if not prepared:
+        print("Already installed; nothing to prepare.")
+        return
     # All resources must fit their existing allocations before writing any output.
     output.mkdir(parents=True)
     overlay = output / "overlay" / "exd"

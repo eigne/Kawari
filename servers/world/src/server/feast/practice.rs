@@ -12,11 +12,7 @@ use crate::server::{
 };
 use kawari::{
     common::{CharacterMode, ObjectId, ObjectTypeId, Position},
-    ipc::zone::{
-        ActionEffect, ActionType, BattleNpcSubKind, CharacterDataFlag, DamageElement, DamageKind,
-        DamageType, ObjectKind, ServerZoneIpcData, ServerZoneIpcSegment, SpawnNpc, TargetEffect,
-        TargetEffectKind,
-    },
+    ipc::zone::{BattleNpcSubKind, CharacterDataFlag, ObjectKind, SpawnNpc},
 };
 use parking_lot::Mutex;
 use std::{
@@ -249,46 +245,9 @@ fn strike(
         return;
     };
     let common = actor.get_common_spawn_mut();
-    let amount = common.health_points.min(damage as u32) as u16;
-    common.health_points -= amount as u32;
-    let target_id = ObjectTypeId {
-        object_id: target,
-        ..Default::default()
-    };
-    let mut effects = [TargetEffect::default(); 8];
-    effects[0].0 = TargetEffectKind::Damage {
-        damage_kind: DamageKind::default(),
-        damage_type: DamageType::Physical,
-        damage_element: DamageElement::Unaspected,
-        bonus_percent: 0,
-        unk3: 0,
-        unk4: 0,
-        amount,
-    };
-    {
-        let mut net = network.lock();
-        let result = ActionEffect {
-            action_id: 870,
-            spell_id: 870,
-            action_type: ActionType::Action,
-            animation_target_id: target_id,
-            targets: vec![target_id],
-            effects,
-            animation_lock: kawari::common::ANIMATION_LOCK_TIME,
-            global_sequence: net.global_action_sequence,
-            ..Default::default()
-        };
-        net.global_action_sequence = net.global_action_sequence.wrapping_add(1);
-        net.send_in_range_inclusive_instance(
-            source,
-            instance,
-            FromServer::PacketSegment(
-                ServerZoneIpcSegment::new(ServerZoneIpcData::ActionEffect1(result)),
-                source,
-            ),
-            DestinationNetwork::ZoneClients,
-        );
-    }
+    let amount = common.health_points.min(damage as u32);
+    common.health_points -= amount;
+    super::effects::send_strike(instance, network, source, target, amount);
     crate::server::actor::update_actor_hp_mp(network.clone(), instance, target);
 }
 

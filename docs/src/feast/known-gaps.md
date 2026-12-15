@@ -24,23 +24,28 @@ The real preparation was longer; 5 seconds is a development convenience.
 ## Not implemented
 
 - **Matchmaking and ranks**: no queue that forms teams of four from separate
-  players, no ranked tiers, seasons, rewards or result screen. Groups are
+  players, no ranked tiers, seasons or rewards. Groups are
   formed by hand, as [custom matches](arena.md#custom-matches); the Party
   Finder is a stub, so players invite each other directly.
-- **The location-action packet**: ground-targeted actions go through a chat
-  command sent by the HUD.
-- **Line of sight and collision** for actions and dashes.
+- **The location-action packet** is not decoded (its opcode is unknown):
+  the HUD also sends the aimed point as a chat command, and the server logs
+  the client's own packet as an unknown zone packet.
+- **Full 3D collision.** With the arena navmesh loaded, combat traces across
+  the walkable surface for line of sight and clips forced movement at its
+  edges. This models static obstacles represented by the mesh. Overhangs
+  and moving objects require separate collision data. If the navmesh is
+  unavailable, the arena uses its previous unchecked behavior.
 - **Native icons for a few statuses** that have no matching Status row
   (internal ones such as Riddle of Fire's weaponskill bonus, Scorch Ready,
   Verfinisher, Astral Fire and the Dragoon gauge states). They work but are
   invisible; the job gauge shows the gauge states.
 - **Weather** changes that came with Marked for Culling.
-- **Original UI windows** other than the header: the Feast's PvP Actions
-  window and result screen were rebuilt or left out.
+- **Original UI windows** other than the header. The HUD has its own PvP
+  Actions window and custom-match scoreboard.
 
 ## Updating to a new client version
 
-The fork supports one client build at a time (currently 7.57h1). After a game
+The fork supports one client build at a time (currently 7.58h1). After a game
 update:
 
 1. Re-run the client data patch's `prepare` steps; update the expected build
